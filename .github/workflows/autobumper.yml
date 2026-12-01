@@ -1,0 +1,262 @@
+name: Updatecli
+
+on:
+  workflow_dispatch:
+  # Trigger Updatecli once day by a cronjob
+  schedule:
+    # * is a special character in YAML so you have to quote this string
+    # Run once a day
+    - cron: "0 0 * * *"
+
+permissions:
+  # Required by Updatecli to create Git Commit(s)
+  contents: "write"
+  # Required by Updatecli to open GitHub pull request
+  pull-requests: "write"
+  # Required by Updatecli to update GitHub action workflows
+  actions: "write"
+
+jobs:
+  discover:
+    # Only reads the tree; the write scopes above are for the bump job.
+    permissions:
+      contents: "read"
+    runs-on: "ubuntu-latest"
+    outputs:
+      configs: ${{ steps.list.outputs.configs }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: List the Updatecli manifests
+        id: list
+        # The matrix used to restate this directory by hand. It never
+        # listed updatecli.d/vm-tools.yaml, so for the four months that
+        # file existed qemu-guest-agent, glib, open-vm-tools and mspack
+        # were offered no bumps at all. Read the directory instead, so a
+        # new manifest is picked up by adding the file.
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          names=()
+          for manifest in updatecli.d/*.yaml updatecli.d/*.yml; do
+            name=${manifest##*/}
+            name=${name%.yaml}
+            names+=("${name%.yml}")
+          done
+          # An empty matrix skips the job without failing it, which is
+          # the same silent nothing this change exists to remove.
+          if [ ${#names[@]} -eq 0 ]; then
+            echo "no manifests found in updatecli.d" >&2
+            exit 1
+          fi
+          configs=$(printf '%s\n' "${names[@]}" | jq -R . | jq -sc .)
+          echo "configs=${configs}" >> "${GITHUB_OUTPUT}"
+          echo "${configs}"
+
+  updatecli:
+    needs: discover
+    runs-on: "ubuntu-latest"
+    strategy:
+        # Each config is an independent bump group. Letting one failure cancel
+        # the rest hides which of the other groups had updates to offer.
+        fail-fast: false
+        matrix:
+            config: ${{ fromJSON(needs.discover.outputs.configs) }}
+    steps:
+      - name: Install Updatecli in the runner
+        uses: updatecli/updatecli-action@v3.12.0
+      - name: commit and push changes
+        env:
+          # updatecli's github release sources, autobumper-changelog.rb and gh
+          # all read this. It stays a user token: a pull request opened by the
+          # workflow's own token does not start `pull_request` runs.
+          GITHUB_TOKEN: ${{ secrets.PAT_TOKEN }}
+          # git pushes the bump branch with the workflow's own token, which has
+          # contents: write on this repository (declared above). No ruleset
+          # applies to branches other than main.
+          REPO_TOKEN: ${{ github.token }}
+        run: |
+          set -ex
+          # The bump branch lives in kairos-io/hadron, not in a fork.
+          # PR_multiarch.yml gates its per-PR BuildKit cache on
+          # `head.repo.full_name == github.repository`, because a pull request
+          # opened from a fork cannot reach the quay credentials. On a fork
+          # pull request every `cache-to` collapses to '', so the twenty-two
+          # cache-warming jobs publish nothing and each image leg recompiles
+          # the sub-trees they had just built. Measured on #670, the kernel
+          # bump of 2026-10-04: 614 of that run's 1201 runner minutes went
+          # into artifacts no later job could read.
+          #
+          # kairos-io/hadron carries no ruleset on branches other than main,
+          # and no workflow triggers on an arbitrary branch push, so pushing
+          # the bump branch here costs nothing and turns the handoff on.
+          git clone "https://x-access-token:${REPO_TOKEN}@github.com/kairos-io/hadron.git" repo
+          cd repo
+
+          # One branch per bump group, with no run identifier in the name.
+          # The name used to end in the sha of the run that created it, so the
+          # daily cron asked for a different branch every day and the "does a
+          # pull request already exist" lookup below could never find the one
+          # the previous run had left open. Every run opened a second pull
+          # request for a bump that already had one: #715 and #720 both carry
+          # glib 2.86.2 to 2.90.1, #674 and #679 both carry openssh 10.5p1 to
+          # 10.6p1 a day apart, and a human closed the loser each time.
+          branch="bumps-${{ matrix.config }}"
+
+          # Branches of the old `bumps-<group>-<run sha>` naming are left over
+          # in this repository. Nothing creates them any more, so deleting the
+          # finished ones cannot race with a sibling matrix job. A branch of
+          # the current naming is skipped: it belongs to a bump group, and
+          # that group's own job is what decides its fate.
+          for stale in $(git ls-remote --heads origin 'bumps-*' | sed 's#.*refs/heads/##'); do
+            suffix=${stale##*-}
+            [ ${#suffix} -eq 40 ] || continue
+            case "$suffix" in
+              *[!0-9a-f]*) continue ;;
+            esac
+            state=$(gh pr list --head "$stale" --base main --repo kairos-io/hadron --state all --json state -q '.[0].state // ""')
+            if [ "$state" = "MERGED" ] || [ "$state" = "CLOSED" ]; then
+              git push origin --delete "$stale" || echo "could not delete ${stale}"
+            fi
+          done
+
+          # updatecli is deterministic against its manifest, so an earlier
+          # attempt on the same branch has nothing to contribute: always start
+          # from main.
+          git checkout -B "$branch" origin/main
+
+          # updatecli exits 0 when a source fails. It prints "Something went
+          # wrong", counts the group as succeeded and moves on, so for weeks
+          # this job stayed green while the git sources could not clone the
+          # mirror (kairos-io/kairos#6138). Keep its output and read it.
+          #
+          # The log lives outside the clone so `git add` can never pick it
+          # up. pipefail keeps updatecli's own exit code: without it the
+          # pipeline reports tee's, and a manifest updatecli cannot even load
+          # would pass.
+          set -o pipefail
+          updatecli_log="${RUNNER_TEMP}/updatecli-${{ matrix.config }}.log"
+          check_log="$PWD/.github/scripts/updatecli-check-log.sh"
+          updatecli apply --config updatecli.d/${{ matrix.config }}.yaml 2>&1 | tee "$updatecli_log"
+
+          # Most failures are an upstream git host answering 502 or 418, or
+          # cutting a clone short, and a later try gets through. Retry up to
+          # three more times with a growing pause. The targets only edit files
+          # in this tree, so each retry runs on top of what the earlier
+          # attempts already bumped and keeps those bumps.
+          for attempt in 1 2 3; do
+            if sh "$check_log" "$updatecli_log" > /dev/null; then
+              break
+            fi
+            wait=$((attempt * 30))
+            echo "updatecli reported a failure, retry ${attempt}/3 in ${wait} seconds"
+            sleep "$wait"
+            updatecli apply --config updatecli.d/${{ matrix.config }}.yaml 2>&1 | tee "$updatecli_log"
+          done
+
+          # A failure that survives the retry must not stop the bumps that
+          # worked from shipping, so the rest of this step still runs and the
+          # verdict is given on the way out, on every exit path including the
+          # early "No changes to commit" one. The check prints one annotation
+          # per failing source or target.
+          trap 'rc=$?; sh "$check_log" "$updatecli_log" || rc=1; exit $rc' EXIT
+
+          # updatecli writes whatever its source returns, older or not. Put
+          # back any version it moved backwards before anything else reads the
+          # Dockerfile, so no bump pull request ever downgrades a package
+          # (#814 took openssh from 10.6p2 to 10.6p1).
+          sh .github/scripts/revert-version-downgrades.sh
+
+          # updatecli moves the version ARG and nothing else, but the matching
+          # sha256 lives in sources.yaml and still describes the previous
+          # release. Both consumers of that field then reject the new tarball:
+          # populate-sources fails the cell on a checksum mismatch, and the
+          # downloader stages hack/render.sh writes for fork pull requests
+          # exhaust their URL list without a match. Every bump opened a pull
+          # request that could not build until this step existed.
+          #
+          # Runs before update-kernel-configs so a kernel version no URL serves
+          # is reverted before the configs are regenerated against it.
+          ./hack/refresh-source-checksums.sh --changed
+
+          # For kernel-and-boot, regenerate kernel configs to match the new kernel version
+          if [ "${{ matrix.config }}" = "kernel-and-boot" ]; then
+            make update-kernel-configs
+          fi
+
+          git add Dockerfile sources.yaml files/bash/patches.sha256
+
+          # For kernel-and-boot, also stage the regenerated kernel config files
+          if [ "${{ matrix.config }}" = "kernel-and-boot" ]; then
+            git add files/kernel/
+          fi
+          
+          # Check if there are staged changes
+          if git diff --cached --quiet; then
+            echo "No changes to commit. Checking PR state."
+            decision=$(gh pr list --head "$branch" --base main --repo kairos-io/hadron --state all --json number,state \
+              | .github/scripts/bump-pr-action.sh)
+            pr_state=${decision%% *}
+            pr_number=${decision#* }
+            case "$pr_state" in
+              open)   echo "PR #$pr_number is open and already carries this bump. Nothing to do." ;;
+              closed) echo "PR #$pr_number was closed without merging. Deleting remote '$branch' branch to allow clean recreation."
+                      git push origin --delete "$branch" || echo "Remote branch already deleted." ;;
+              merged) echo "PR #$pr_number is merged. Nothing to do." ;;
+              none)   echo "No PR found and no changes to commit. Nothing to do." ;;
+            esac
+            exit 0
+          fi
+          
+          # Commit and push changes
+          git config user.name "ci-robbot"
+          git config user.email "robot@c3os.io"
+          export UPDATECLI_MANIFEST="updatecli.d/${{ matrix.config }}.yaml"
+          ruby .github/scripts/autobumper-changelog.rb
+
+          git commit -s -F /tmp/commit_msg.txt
+          git push origin "$branch" --force
+          PR_TITLE=$(cat /tmp/pr_title.txt)
+          
+          # The branch is reused by every bump of this group, so it can already
+          # carry a pull request. A merged one belongs to the previous bump and
+          # this run needs its own, which is why `merged` creates rather than
+          # edits.
+          decision=$(gh pr list --head "$branch" --base main --repo kairos-io/hadron --state all --json number,state \
+            | .github/scripts/bump-pr-action.sh)
+          pr_state=${decision%% *}
+          pr_number=${decision#* }
+          case "$pr_state" in
+            open)
+              echo "PR #$pr_number is open. Updating title and body."
+              gh pr edit "$pr_number" --title "$PR_TITLE" --body-file /tmp/pr_body.md --repo kairos-io/hadron
+              ;;
+            closed)
+              echo "PR #$pr_number was closed without merging. Attempting to reopen."
+              if gh pr reopen "$pr_number" --repo kairos-io/hadron; then
+                gh pr edit "$pr_number" --title "$PR_TITLE" --body-file /tmp/pr_body.md --repo kairos-io/hadron
+              else
+                echo "Failed to reopen PR. Creating a new one."
+                gh pr create --title "$PR_TITLE" --body-file /tmp/pr_body.md --head "$branch" --base main --repo kairos-io/hadron
+              fi
+              ;;
+            *)
+              echo "No open or closed PR carries this branch. Creating a new one."
+              gh pr create --title "$PR_TITLE" --body-file /tmp/pr_body.md --head "$branch" --base main --repo kairos-io/hadron
+              ;;
+          esac
+
+          # Put the bump on the org QA board so it gets QA'd like any other
+          # card. The branch is reused, so this also runs when the PR was only
+          # updated: new content on the branch needs a fresh QA. Failing to
+          # reach the board must not fail the bump.
+          pr_url=$(gh pr list --head "$branch" --base main --repo kairos-io/hadron --state open --json url --jq '.[0].url')
+          if [ -n "$pr_url" ]; then
+            item_id=$(gh project item-add 1 --owner kairos-io --url "$pr_url" --format json --jq '.id') \
+              && gh project item-edit \
+                --project-id PVT_kwDOBrVfSM4AGI3D \
+                --id "$item_id" \
+                --field-id PVTSSF_lADOBrVfSM4AGI3DzgDia1k \
+                --single-select-option-id 3f5385f2 \
+              || echo "::warning::could not add $pr_url to the QA board (does PAT_TOKEN have the project scope?)"
+          fi

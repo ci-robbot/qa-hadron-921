@@ -1,0 +1,2711 @@
+name: Build main and release images
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  # release.yml starts the release build this way on the tag it pushes,
+  # because a tag pushed with GITHUB_TOKEN starts no workflow. A run on a
+  # tag ref behaves like a tag push: every job decides by github.ref. The
+  # populate-sources job refuses any other ref.
+  workflow_dispatch:
+
+# Read-only by default. A job that needs more (packages, attestations,
+# id-token, pull-requests) asks for it in its own permissions block.
+permissions:
+  contents: read
+
+env:
+  VERSION: ${{ github.ref_name }}
+  CACHE_TO: mode=max,ignore-error=true,compression=zstd,compression-level=3,oci-mediatypes=true,image-manifest=true
+  CACHE_TO_MIN: mode=min,ignore-error=true,compression=zstd,compression-level=3,oci-mediatypes=true,image-manifest=true
+
+# Tags should not save the cache as they wont be ever reused for further builds
+# so we only set the cache save on branch builds
+#
+# A main build is never cancelled. BuildKit writes the cache only when a
+# build finishes, and the default kernel takes about an hour, so cancelling
+# on every merge threw that hour away and the next run started the kernel
+# from scratch again. With cancel-in-progress off, GitHub keeps one run
+# going and one pending per ref, and replaces the pending run with the
+# newest push, so the queue does not grow.
+concurrency:
+  group: ci-image-${{ github.ref_name }}-${{ github.repository }}
+  cancel-in-progress: false
+jobs:
+  # See populate-sources.yml for details. Gates every downstream
+  # docker/build-push-action so ghcr source images are populated
+  # before FROM lines try to resolve.
+  populate-sources:
+    # A workflow_dispatch run builds only a release tag. Every build job
+    # depends on this one, so on any other ref the whole run is skipped
+    # instead of pushing images named after that ref.
+    if: github.event_name == 'push' || startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/populate-sources.yml
+    permissions:
+      contents: read
+      packages: write
+    secrets: inherit
+
+  # ============================================================================
+  # amd64 per-stage cache jobs
+  # ============================================================================
+  # Mirrors the riscv64 layout: one job per compiled sub-tree so each writes
+  # its own quay cache tag. Splitting the tags stops a single failing blob
+  # push at the end of a 60min container build from silently invalidating
+  # everything downstream (cache-to has ignore-error=true by design, so a
+  # partial monolithic tag would go unnoticed and every subsequent PR would
+  # start recompiling from mid-toolchain).
+  #
+  # Dependency graph (per arch):
+  #   stage0-amd64 → stage1-amd64 → rsync-amd64 ─┬→ cmake-amd64 ────────┐
+  #                                                  ├→ kernel-amd64 (×2)  ─┤
+  #                                                  ├→ systemd-amd64 ─────┤→ toolchain-amd64
+  #                                                  └→ python-amd64 ──────┘        ↓
+  #                                                                          container-amd64
+
+  stage0-amd64:
+    runs-on: ubuntu-latest-16-cores
+    needs: populate-sources
+    permissions:
+      packages: write
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Render Dockerfile
+        uses: ./.github/actions/render-dockerfile
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@master
+        with:
+          cleanup: false
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 4
+      - name: Log in to quay.io for cache
+        uses: docker/login-action@v4
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_IO_USERNAME }}
+          password: ${{ secrets.QUAY_IO_PASSWORD }}
+      - name: Extract metadata (tags, labels) for Docker
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          labels: |
+            org.opencontainers.image.licenses=Apache-2.0
+      - name: Build stage0
+        uses: docker/build-push-action@v7
+        env:
+          SOURCE_DATE_EPOCH: 0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: ./
+          file: ./Dockerfile
+          platforms: linux/amd64
+          labels: ${{ steps.meta.outputs.labels }}
+          target: stage0
+          cache-from: |
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage0-amd64,mode=max
+          cache-to: ${{ github.ref_name == 'main' && format('type=registry,ref=quay.io/kairos/hadron-build-cache:stage0-amd64,{0}', env.CACHE_TO) || '' }}
+
+  stage1-amd64:
+    runs-on: ubuntu-latest-16-cores
+    needs: [stage0-amd64]
+    permissions:
+      packages: write
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Render Dockerfile
+        uses: ./.github/actions/render-dockerfile
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@master
+        with:
+          cleanup: false
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 4
+      - name: Log in to quay.io for cache
+        uses: docker/login-action@v4
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_IO_USERNAME }}
+          password: ${{ secrets.QUAY_IO_PASSWORD }}
+      - name: Extract metadata (tags, labels) for Docker
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          labels: |
+            org.opencontainers.image.licenses=Apache-2.0
+      - name: Build stage1-merge
+        uses: docker/build-push-action@v7
+        env:
+          SOURCE_DATE_EPOCH: 0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: ./
+          file: ./Dockerfile
+          platforms: linux/amd64
+          labels: ${{ steps.meta.outputs.labels }}
+          target: stage1-merge
+          cache-from: |
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage0-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage1-merge-amd64,mode=max
+          cache-to: ${{ github.ref_name == 'main' && format('type=registry,ref=quay.io/kairos/hadron-build-cache:stage1-merge-amd64,{0}', env.CACHE_TO) || '' }}
+
+  rsync-amd64:
+    runs-on: ubuntu-latest-4-cores
+    needs: [stage1-amd64]
+    permissions:
+      packages: write
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Render Dockerfile
+        uses: ./.github/actions/render-dockerfile
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@master
+        with:
+          cleanup: false
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 4
+      - name: Log in to quay.io for cache
+        uses: docker/login-action@v4
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_IO_USERNAME }}
+          password: ${{ secrets.QUAY_IO_PASSWORD }}
+      - name: Extract metadata (tags, labels) for Docker
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          labels: |
+            org.opencontainers.image.licenses=Apache-2.0
+      - name: Build rsync
+        uses: docker/build-push-action@v7
+        env:
+          SOURCE_DATE_EPOCH: 0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: ./
+          file: ./Dockerfile
+          platforms: linux/amd64
+          labels: ${{ steps.meta.outputs.labels }}
+          target: rsync
+          cache-from: |
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage0-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage1-merge-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:rsync-amd64,mode=max
+          cache-to: ${{ github.ref_name == 'main' && format('type=registry,ref=quay.io/kairos/hadron-build-cache:rsync-amd64,{0}', env.CACHE_TO) || '' }}
+
+  cmake-amd64:
+    runs-on: cncf-ubuntu-24-96-x86
+    needs: [rsync-amd64]
+    permissions:
+      packages: write
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Render Dockerfile
+        uses: ./.github/actions/render-dockerfile
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@master
+        with:
+          cleanup: false
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 4
+      - name: Log in to quay.io for cache
+        uses: docker/login-action@v4
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_IO_USERNAME }}
+          password: ${{ secrets.QUAY_IO_PASSWORD }}
+      - name: Extract metadata (tags, labels) for Docker
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          labels: |
+            org.opencontainers.image.licenses=Apache-2.0
+      - name: Build cmake
+        uses: docker/build-push-action@v7
+        env:
+          SOURCE_DATE_EPOCH: 0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: ./
+          file: ./Dockerfile
+          platforms: linux/amd64
+          labels: ${{ steps.meta.outputs.labels }}
+          target: cmake
+          cache-from: |
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage0-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage1-merge-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:rsync-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:cmake-amd64,mode=max
+          cache-to: ${{ github.ref_name == 'main' && format('type=registry,ref=quay.io/kairos/hadron-build-cache:cmake-amd64,{0}', env.CACHE_TO) || '' }}
+
+  kernel-amd64:
+    runs-on: cncf-ubuntu-24-96-x86
+    # MODULE_SIGNING_KEY is a secret of this environment, which only main and
+    # release tags may use. See files/kernel/module-signing/README.md.
+    environment: module-signing
+    strategy:
+      matrix:
+        kernel: [cloud, default]
+        fips: [no-fips]
+        # Named here so the ci leg below is a leg of its own. Without it the
+        # include entry would be merged into the default no-fips leg.
+        signing: [release]
+        # The FIPS image legs build kernel-base against openssl-fips, so their
+        # kernel graph shares no cache with the no-fips one. Build it here, in
+        # parallel, instead of serially inside hadron-bios-amd64 (cloud, fips).
+        include:
+          - kernel: cloud
+            fips: fips
+          - kernel: default
+            fips: fips
+          # The kernel a pull request builds (default, no-fips, amd64), signed
+          # with the public CI key. Pull requests have no release key, and the
+          # key's fingerprint is part of the kernel's cache key, so this leg
+          # only fills the kernel-misc-default-ci-amd64 cache tag that
+          # PR_multiarch.yml reads. Nothing it builds is published.
+          - kernel: default
+            fips: no-fips
+            signing: ci
+    needs: [rsync-amd64]
+    permissions:
+      packages: write
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Render Dockerfile
+        uses: ./.github/actions/render-dockerfile
+      - name: Select the kernel module signing key
+        id: modsign
+        uses: ./.github/actions/module-signing-key
+        with:
+          key: ${{ matrix.signing != 'ci' && secrets.MODULE_SIGNING_KEY || '' }}
+          required: ${{ matrix.signing != 'ci' }}
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@master
+        with:
+          cleanup: false
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 4
+      - name: Log in to quay.io for cache
+        uses: docker/login-action@v4
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_IO_USERNAME }}
+          password: ${{ secrets.QUAY_IO_PASSWORD }}
+      - name: Extract metadata (tags, labels) for Docker
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          labels: |
+            org.opencontainers.image.licenses=Apache-2.0
+      # kernel-artifacts is everything the image stages take from the kernel:
+      # the kernel and modules (with the FIPS HMAC on a FIPS leg), kernel-misc
+      # and the headers. The cache tag keeps its kernel-misc-* name so the
+      # tags main has already published stay in use.
+      - name: Build kernel-artifacts
+        id: build
+        uses: docker/build-push-action@v7
+        env:
+          SOURCE_DATE_EPOCH: 0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: ./
+          file: ./Dockerfile
+          platforms: linux/amd64
+          labels: ${{ steps.meta.outputs.labels }}
+          target: kernel-artifacts
+          cache-from: |
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage0-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage1-merge-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:rsync-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:kernel-misc-${{ matrix.kernel }}${{ matrix.fips == 'fips' && '-fips' || '' }}${{ matrix.signing == 'ci' && '-ci' || '' }}-amd64,mode=max
+          cache-to: ${{ github.ref_name == 'main' && format('type=registry,ref=quay.io/kairos/hadron-build-cache:kernel-misc-{1}{2}{3}-amd64,{0}', env.CACHE_TO, matrix.kernel, matrix.fips == 'fips' && '-fips' || '', matrix.signing == 'ci' && '-ci' || '') || '' }}
+          secret-files: |
+            module-signing-key=${{ steps.modsign.outputs.file }}
+          build-args: |
+            MODULE_SIGNING_CERT_FPR=${{ steps.modsign.outputs.fingerprint }}
+            KERNEL_TYPE=${{ matrix.kernel }}
+            FIPS=${{ matrix.fips }}
+      # Stages that stage0 and stage1 already cached should never run here.
+      # This turns a silent rebuild (the kernel taking an hour inside an image
+      # job) into a warning on the run summary.
+      - name: Warn about rebuilt upstream stages
+        if: ${{ !cancelled() }}
+        env:
+          METADATA: ${{ steps.build.outputs.metadata }}
+          BUILDER: ${{ steps.buildx.outputs.name }}
+        run: |
+          # `${METADATA:-{}}` would end at the first `}` and append a stray one
+          # whenever METADATA is set, which breaks jq.
+          meta="${METADATA:-}"
+          [ -n "${meta}" ] || meta='{}'
+          ref=$(jq -r '."buildx.build.ref" // empty' <<< "${meta}")
+          # `history logs` writes the log to stderr.
+          if [ -z "${ref}" ] || ! docker buildx history logs --builder "${BUILDER}" "${ref##*/}" > "${RUNNER_TEMP}/build.log" 2>&1; then
+            echo "No build record to check"
+            exit 0
+          fi
+          ./hack/ci-rebuild-guard.sh "${RUNNER_TEMP}/build.log" '^(skeleton|stage1|stage1-merge|[a-z0-9-]+-stage0)$'
+
+  systemd-amd64:
+    runs-on: cncf-ubuntu-24-96-x86
+    strategy:
+      matrix:
+        # See kernel-amd64: systemd links openssl, so FIPS needs its own graph.
+        fips: [no-fips, fips]
+    needs: [rsync-amd64]
+    permissions:
+      packages: write
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Render Dockerfile
+        uses: ./.github/actions/render-dockerfile
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@master
+        with:
+          cleanup: false
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 4
+      - name: Log in to quay.io for cache
+        uses: docker/login-action@v4
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_IO_USERNAME }}
+          password: ${{ secrets.QUAY_IO_PASSWORD }}
+      - name: Extract metadata (tags, labels) for Docker
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          labels: |
+            org.opencontainers.image.licenses=Apache-2.0
+      - name: Build systemd
+        uses: docker/build-push-action@v7
+        env:
+          SOURCE_DATE_EPOCH: 0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: ./
+          file: ./Dockerfile
+          platforms: linux/amd64
+          labels: ${{ steps.meta.outputs.labels }}
+          target: systemd
+          cache-from: |
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage0-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage1-merge-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:rsync-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:systemd${{ matrix.fips == 'fips' && '-fips' || '' }}-amd64,mode=max
+          cache-to: ${{ github.ref_name == 'main' && format('type=registry,ref=quay.io/kairos/hadron-build-cache:systemd{1}-amd64,{0}', env.CACHE_TO, matrix.fips == 'fips' && '-fips' || '') || '' }}
+          build-args: |
+            FIPS=${{ matrix.fips }}
+
+  python-amd64:
+    runs-on: ubuntu-latest-16-cores
+    needs: [rsync-amd64]
+    permissions:
+      packages: write
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Render Dockerfile
+        uses: ./.github/actions/render-dockerfile
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@master
+        with:
+          cleanup: false
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 4
+      - name: Log in to quay.io for cache
+        uses: docker/login-action@v4
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_IO_USERNAME }}
+          password: ${{ secrets.QUAY_IO_PASSWORD }}
+      - name: Extract metadata (tags, labels) for Docker
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          labels: |
+            org.opencontainers.image.licenses=Apache-2.0
+      - name: Build python-build
+        uses: docker/build-push-action@v7
+        env:
+          SOURCE_DATE_EPOCH: 0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: ./
+          file: ./Dockerfile
+          platforms: linux/amd64
+          labels: ${{ steps.meta.outputs.labels }}
+          target: python-build
+          cache-from: |
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage0-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage1-merge-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:rsync-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:python-build-amd64,mode=max
+          cache-to: ${{ github.ref_name == 'main' && format('type=registry,ref=quay.io/kairos/hadron-build-cache:python-build-amd64,{0}', env.CACHE_TO) || '' }}
+
+  # ============================================================================
+  # arm64 per-stage cache jobs
+  # ============================================================================
+  # Mirrors the riscv64 layout: one job per compiled sub-tree so each writes
+  # its own quay cache tag. Splitting the tags stops a single failing blob
+  # push at the end of a 60min container build from silently invalidating
+  # everything downstream (cache-to has ignore-error=true by design, so a
+  # partial monolithic tag would go unnoticed and every subsequent PR would
+  # start recompiling from mid-toolchain).
+  #
+  # Dependency graph (per arch):
+  #   stage0-arm64 → stage1-arm64 → rsync-arm64 ─┬→ cmake-arm64 ────────┐
+  #                                                  ├→ kernel-arm64 (×2)  ─┤
+  #                                                  ├→ systemd-arm64 ─────┤→ toolchain-arm64
+  #                                                  └→ python-arm64 ──────┘        ↓
+  #                                                                          container-arm64
+
+  stage0-arm64:
+    runs-on: cncf-ubuntu-8-32-arm
+    needs: populate-sources
+    permissions:
+      packages: write
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Render Dockerfile
+        uses: ./.github/actions/render-dockerfile
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@master
+        with:
+          cleanup: false
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 4
+      - name: Log in to quay.io for cache
+        uses: docker/login-action@v4
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_IO_USERNAME }}
+          password: ${{ secrets.QUAY_IO_PASSWORD }}
+      - name: Extract metadata (tags, labels) for Docker
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          labels: |
+            org.opencontainers.image.licenses=Apache-2.0
+      - name: Build stage0
+        uses: docker/build-push-action@v7
+        env:
+          SOURCE_DATE_EPOCH: 0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: ./
+          file: ./Dockerfile
+          platforms: linux/arm64
+          labels: ${{ steps.meta.outputs.labels }}
+          target: stage0
+          cache-from: |
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage0-arm64,mode=max
+          cache-to: ${{ github.ref_name == 'main' && format('type=registry,ref=quay.io/kairos/hadron-build-cache:stage0-arm64,{0}', env.CACHE_TO) || '' }}
+          build-args: |
+            ARCH=aarch64
+            BUILD_ARCH=aarch64
+
+  stage1-arm64:
+    runs-on: cncf-ubuntu-8-32-arm
+    needs: [stage0-arm64]
+    permissions:
+      packages: write
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Render Dockerfile
+        uses: ./.github/actions/render-dockerfile
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@master
+        with:
+          cleanup: false
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 4
+      - name: Log in to quay.io for cache
+        uses: docker/login-action@v4
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_IO_USERNAME }}
+          password: ${{ secrets.QUAY_IO_PASSWORD }}
+      - name: Extract metadata (tags, labels) for Docker
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          labels: |
+            org.opencontainers.image.licenses=Apache-2.0
+      - name: Build stage1-merge
+        uses: docker/build-push-action@v7
+        env:
+          SOURCE_DATE_EPOCH: 0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: ./
+          file: ./Dockerfile
+          platforms: linux/arm64
+          labels: ${{ steps.meta.outputs.labels }}
+          target: stage1-merge
+          cache-from: |
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage0-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage1-merge-arm64,mode=max
+          cache-to: ${{ github.ref_name == 'main' && format('type=registry,ref=quay.io/kairos/hadron-build-cache:stage1-merge-arm64,{0}', env.CACHE_TO) || '' }}
+          build-args: |
+            ARCH=aarch64
+            BUILD_ARCH=aarch64
+
+  rsync-arm64:
+    runs-on: cncf-ubuntu-4-16-arm
+    needs: [stage1-arm64]
+    permissions:
+      packages: write
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Render Dockerfile
+        uses: ./.github/actions/render-dockerfile
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@master
+        with:
+          cleanup: false
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 4
+      - name: Log in to quay.io for cache
+        uses: docker/login-action@v4
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_IO_USERNAME }}
+          password: ${{ secrets.QUAY_IO_PASSWORD }}
+      - name: Extract metadata (tags, labels) for Docker
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          labels: |
+            org.opencontainers.image.licenses=Apache-2.0
+      - name: Build rsync
+        uses: docker/build-push-action@v7
+        env:
+          SOURCE_DATE_EPOCH: 0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: ./
+          file: ./Dockerfile
+          platforms: linux/arm64
+          labels: ${{ steps.meta.outputs.labels }}
+          target: rsync
+          cache-from: |
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage0-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage1-merge-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:rsync-arm64,mode=max
+          cache-to: ${{ github.ref_name == 'main' && format('type=registry,ref=quay.io/kairos/hadron-build-cache:rsync-arm64,{0}', env.CACHE_TO) || '' }}
+          build-args: |
+            ARCH=aarch64
+            BUILD_ARCH=aarch64
+
+  cmake-arm64:
+    runs-on: cncf-ubuntu-32-128-arm
+    needs: [rsync-arm64]
+    permissions:
+      packages: write
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Render Dockerfile
+        uses: ./.github/actions/render-dockerfile
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@master
+        with:
+          cleanup: false
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 4
+      - name: Log in to quay.io for cache
+        uses: docker/login-action@v4
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_IO_USERNAME }}
+          password: ${{ secrets.QUAY_IO_PASSWORD }}
+      - name: Extract metadata (tags, labels) for Docker
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          labels: |
+            org.opencontainers.image.licenses=Apache-2.0
+      - name: Build cmake
+        uses: docker/build-push-action@v7
+        env:
+          SOURCE_DATE_EPOCH: 0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: ./
+          file: ./Dockerfile
+          platforms: linux/arm64
+          labels: ${{ steps.meta.outputs.labels }}
+          target: cmake
+          cache-from: |
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage0-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage1-merge-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:rsync-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:cmake-arm64,mode=max
+          cache-to: ${{ github.ref_name == 'main' && format('type=registry,ref=quay.io/kairos/hadron-build-cache:cmake-arm64,{0}', env.CACHE_TO) || '' }}
+          build-args: |
+            ARCH=aarch64
+            BUILD_ARCH=aarch64
+
+  kernel-arm64:
+    runs-on: cncf-ubuntu-32-128-arm
+    # MODULE_SIGNING_KEY is a secret of this environment, which only main and
+    # release tags may use. See files/kernel/module-signing/README.md.
+    environment: module-signing
+    strategy:
+      matrix:
+        kernel: [cloud, default]
+    needs: [rsync-arm64]
+    permissions:
+      packages: write
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Render Dockerfile
+        uses: ./.github/actions/render-dockerfile
+      - name: Select the kernel module signing key
+        id: modsign
+        uses: ./.github/actions/module-signing-key
+        with:
+          key: ${{ secrets.MODULE_SIGNING_KEY }}
+          required: 'true'
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@master
+        with:
+          cleanup: false
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 4
+      - name: Log in to quay.io for cache
+        uses: docker/login-action@v4
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_IO_USERNAME }}
+          password: ${{ secrets.QUAY_IO_PASSWORD }}
+      - name: Extract metadata (tags, labels) for Docker
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          labels: |
+            org.opencontainers.image.licenses=Apache-2.0
+      # See kernel-amd64 for what kernel-artifacts holds and why the cache tag
+      # keeps its kernel-misc-* name.
+      - name: Build kernel-artifacts
+        uses: docker/build-push-action@v7
+        env:
+          SOURCE_DATE_EPOCH: 0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: ./
+          file: ./Dockerfile
+          platforms: linux/arm64
+          labels: ${{ steps.meta.outputs.labels }}
+          target: kernel-artifacts
+          cache-from: |
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage0-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage1-merge-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:rsync-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:kernel-misc-${{ matrix.kernel }}-arm64,mode=max
+          cache-to: ${{ github.ref_name == 'main' && format('type=registry,ref=quay.io/kairos/hadron-build-cache:kernel-misc-{1}-arm64,{0}', env.CACHE_TO, matrix.kernel) || '' }}
+          secret-files: |
+            module-signing-key=${{ steps.modsign.outputs.file }}
+          build-args: |
+            MODULE_SIGNING_CERT_FPR=${{ steps.modsign.outputs.fingerprint }}
+            KERNEL_TYPE=${{ matrix.kernel }}
+            ARCH=aarch64
+            BUILD_ARCH=aarch64
+
+  systemd-arm64:
+    runs-on: cncf-ubuntu-8-32-arm
+    needs: [rsync-arm64]
+    permissions:
+      packages: write
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Render Dockerfile
+        uses: ./.github/actions/render-dockerfile
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@master
+        with:
+          cleanup: false
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 4
+      - name: Log in to quay.io for cache
+        uses: docker/login-action@v4
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_IO_USERNAME }}
+          password: ${{ secrets.QUAY_IO_PASSWORD }}
+      - name: Extract metadata (tags, labels) for Docker
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          labels: |
+            org.opencontainers.image.licenses=Apache-2.0
+      - name: Build systemd
+        uses: docker/build-push-action@v7
+        env:
+          SOURCE_DATE_EPOCH: 0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: ./
+          file: ./Dockerfile
+          platforms: linux/arm64
+          labels: ${{ steps.meta.outputs.labels }}
+          target: systemd
+          cache-from: |
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage0-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage1-merge-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:rsync-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:systemd-arm64,mode=max
+          cache-to: ${{ github.ref_name == 'main' && format('type=registry,ref=quay.io/kairos/hadron-build-cache:systemd-arm64,{0}', env.CACHE_TO) || '' }}
+          build-args: |
+            ARCH=aarch64
+            BUILD_ARCH=aarch64
+
+  python-arm64:
+    runs-on: cncf-ubuntu-8-32-arm
+    needs: [rsync-arm64]
+    permissions:
+      packages: write
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Render Dockerfile
+        uses: ./.github/actions/render-dockerfile
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@master
+        with:
+          cleanup: false
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 4
+      - name: Log in to quay.io for cache
+        uses: docker/login-action@v4
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_IO_USERNAME }}
+          password: ${{ secrets.QUAY_IO_PASSWORD }}
+      - name: Extract metadata (tags, labels) for Docker
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          labels: |
+            org.opencontainers.image.licenses=Apache-2.0
+      - name: Build python-build
+        uses: docker/build-push-action@v7
+        env:
+          SOURCE_DATE_EPOCH: 0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: ./
+          file: ./Dockerfile
+          platforms: linux/arm64
+          labels: ${{ steps.meta.outputs.labels }}
+          target: python-build
+          cache-from: |
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage0-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage1-merge-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:rsync-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:python-build-arm64,mode=max
+          cache-to: ${{ github.ref_name == 'main' && format('type=registry,ref=quay.io/kairos/hadron-build-cache:python-build-arm64,{0}', env.CACHE_TO) || '' }}
+          build-args: |
+            ARCH=aarch64
+            BUILD_ARCH=aarch64
+
+
+  toolchain-amd64:
+    runs-on: cncf-ubuntu-24-96-x86
+    # MODULE_SIGNING_KEY is a secret of this environment, which only main and
+    # release tags may use. See files/kernel/module-signing/README.md.
+    environment: module-signing
+    needs: [cmake-amd64, kernel-amd64, systemd-amd64, python-amd64]
+    permissions:
+      packages: write
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Render Dockerfile
+        uses: ./.github/actions/render-dockerfile
+      - name: Select the kernel module signing key
+        id: modsign
+        uses: ./.github/actions/module-signing-key
+        with:
+          key: ${{ secrets.MODULE_SIGNING_KEY }}
+          required: 'true'
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@master
+        with:
+          cleanup: false
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 4
+      - name: Log in to the Container registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Log in to the Container registry for cache
+        uses: docker/login-action@v4
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_IO_USERNAME }}
+          password: ${{ secrets.QUAY_IO_PASSWORD }}
+      - name: Extract metadata (tags, labels) for Docker
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          labels: |
+            org.opencontainers.image.licenses=Apache-2.0
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v7
+        env:
+          SOURCE_DATE_EPOCH: 0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: ./
+          file: ./Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ghcr.io/${{ github.repository }}-toolchain:${{ github.ref_name }}-amd64
+          labels: ${{ steps.meta.outputs.labels }}
+          target: toolchain
+          cache-from: |
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage0-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage1-merge-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:rsync-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:cmake-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:kernel-misc-default-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:systemd-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:python-build-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:toolchain-amd64,mode=max
+          cache-to: ${{ github.ref_name == 'main' && 'type=registry,ref=quay.io/kairos/hadron-build-cache:toolchain-amd64,mode=max,ignore-error=true,compression=zstd,compression-level=3,oci-mediatypes=true,image-manifest=true' || '' }}
+          secret-files: |
+            module-signing-key=${{ steps.modsign.outputs.file }}
+          build-args: |
+            MODULE_SIGNING_CERT_FPR=${{ steps.modsign.outputs.fingerprint }}
+      # Stages that stage0, stage1 and the kernel jobs already cached should never run here.
+      # This turns a silent rebuild (the kernel taking an hour inside an image
+      # job) into a warning on the run summary.
+      - name: Warn about rebuilt upstream stages
+        if: ${{ !cancelled() }}
+        env:
+          METADATA: ${{ steps.build.outputs.metadata }}
+          BUILDER: ${{ steps.buildx.outputs.name }}
+        run: |
+          # `${METADATA:-{}}` would end at the first `}` and append a stray one
+          # whenever METADATA is set, which breaks jq.
+          meta="${METADATA:-}"
+          [ -n "${meta}" ] || meta='{}'
+          ref=$(jq -r '."buildx.build.ref" // empty' <<< "${meta}")
+          # `history logs` writes the log to stderr.
+          if [ -z "${ref}" ] || ! docker buildx history logs --builder "${BUILDER}" "${ref##*/}" > "${RUNNER_TEMP}/build.log" 2>&1; then
+            echo "No build record to check"
+            exit 0
+          fi
+          ./hack/ci-rebuild-guard.sh "${RUNNER_TEMP}/build.log" '^(skeleton|stage1|stage1-merge|[a-z0-9-]+-stage0|kernel-(base|build|modules|misc|default|cloud))$'
+  toolchain-arm64:
+    runs-on: cncf-ubuntu-24-96-arm
+    # MODULE_SIGNING_KEY is a secret of this environment, which only main and
+    # release tags may use. See files/kernel/module-signing/README.md.
+    environment: module-signing
+    needs: [cmake-arm64, kernel-arm64, systemd-arm64, python-arm64]
+    permissions:
+      packages: write
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Render Dockerfile
+        uses: ./.github/actions/render-dockerfile
+      - name: Select the kernel module signing key
+        id: modsign
+        uses: ./.github/actions/module-signing-key
+        with:
+          key: ${{ secrets.MODULE_SIGNING_KEY }}
+          required: 'true'
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@master
+        with:
+          cleanup: false
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 4
+      - name: Log in to the Container registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Log in to the Container registry for cache
+        uses: docker/login-action@v4
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_IO_USERNAME }}
+          password: ${{ secrets.QUAY_IO_PASSWORD }}
+      - name: Extract metadata (tags, labels) for Docker
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          labels: |
+            org.opencontainers.image.licenses=Apache-2.0
+      - name: Build and push
+        uses: docker/build-push-action@v7
+        env:
+          SOURCE_DATE_EPOCH: 0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: ./
+          file: ./Dockerfile
+          platforms: linux/arm64
+          push: true
+          tags: ghcr.io/${{ github.repository }}-toolchain:${{ github.ref_name }}-arm64
+          labels: ${{ steps.meta.outputs.labels }}
+          target: toolchain
+          cache-from: |
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage0-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage1-merge-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:rsync-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:cmake-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:kernel-misc-default-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:systemd-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:python-build-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:toolchain-arm64,mode=max
+          cache-to: ${{ github.ref_name == 'main' && 'type=registry,ref=quay.io/kairos/hadron-build-cache:toolchain-arm64,mode=max,ignore-error=true,compression=zstd,compression-level=3,oci-mediatypes=true,image-manifest=true' || '' }}
+          secret-files: |
+            module-signing-key=${{ steps.modsign.outputs.file }}
+          build-args: |
+            MODULE_SIGNING_CERT_FPR=${{ steps.modsign.outputs.fingerprint }}
+            ARCH=aarch64
+            BUILD_ARCH=aarch64
+  toolchain:
+    needs:
+      - toolchain-amd64
+      - toolchain-arm64
+      # - toolchain-riscv64
+    runs-on: ubuntu-26.04
+    permissions:
+      packages: write
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/metadata-action@v6
+        id: metadata
+        with:
+          images: ghcr.io/${{ github.repository }}-toolchain
+          labels: |
+            org.opencontainers.image.licenses=Apache-2.0
+      - uses: int128/docker-manifest-create-action@v2
+        id: build
+        with:
+          index-annotations: ${{ steps.metadata.outputs.labels }}
+          tags: ${{ steps.metadata.outputs.tags }}
+          sources: |
+            ghcr.io/${{ github.repository }}-toolchain:${{ github.ref_name }}-amd64
+            ghcr.io/${{ github.repository }}-toolchain:${{ github.ref_name }}-arm64
+      - uses: vlaurin/action-ghcr-prune@v0.6.0
+        with:
+          container: "${{ github.event.repository.name }}-toolchain"
+          token: ${{ secrets.GITHUB_TOKEN }}
+          dry-run: 'false'
+          keep-tags-regexes: |
+            ^main$
+            ^v\d+\.\d+\.\d+(-(beta|alpha|rc)[\.-]?\d*)?$
+          prune-tags-regexes: |
+            ^${{ github.ref_name }}-amd64$
+            ^${{ github.ref_name }}-arm64$
+  container-amd64:
+    runs-on: ubuntu-latest-8-cores
+    # Takes the compiled trees from the per-tree jobs, not from the toolchain
+    # job: nothing in the container build reads the toolchain image, and the
+    # toolchain job waits for the kernel. The toolchain still gates publishing
+    # through the `container` job below.
+    needs: [cmake-amd64, systemd-amd64, python-amd64]
+    permissions:
+      packages: write
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Render Dockerfile
+        uses: ./.github/actions/render-dockerfile
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@master
+        with:
+          cleanup: false
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 4
+      - name: Log in to the Container registry
+        uses: docker/login-action@b45d80f862d83dbcd57f89517bcf500b2ab88fb2
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Log in to the Container registry for cache
+        uses: docker/login-action@v4
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_IO_USERNAME }}
+          password: ${{ secrets.QUAY_IO_PASSWORD }}
+      - name: Extract metadata (tags, labels) for Docker
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          labels: |
+            org.opencontainers.image.licenses=Apache-2.0
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v7
+        env:
+          SOURCE_DATE_EPOCH: 0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: ./
+          file: ./Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ghcr.io/${{ github.repository }}-container:${{ github.ref_name }}-amd64
+          labels: ${{ steps.meta.outputs.labels }}
+          target: container
+          cache-from: |
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage0-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage1-merge-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:rsync-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:cmake-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:kernel-misc-default-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:systemd-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:python-build-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:toolchain-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:container-amd64,mode=max
+          cache-to: ${{ github.ref_name == 'main' && 'type=registry,ref=quay.io/kairos/hadron-build-cache:container-amd64,mode=max,ignore-error=true,compression=zstd,compression-level=3,oci-mediatypes=true,image-manifest=true' || '' }}
+      # Stages that stage0, stage1 and the kernel jobs already cached should never run here.
+      # This turns a silent rebuild (the kernel taking an hour inside an image
+      # job) into a warning on the run summary.
+      - name: Warn about rebuilt upstream stages
+        if: ${{ !cancelled() }}
+        env:
+          METADATA: ${{ steps.build.outputs.metadata }}
+          BUILDER: ${{ steps.buildx.outputs.name }}
+        run: |
+          # `${METADATA:-{}}` would end at the first `}` and append a stray one
+          # whenever METADATA is set, which breaks jq.
+          meta="${METADATA:-}"
+          [ -n "${meta}" ] || meta='{}'
+          ref=$(jq -r '."buildx.build.ref" // empty' <<< "${meta}")
+          # `history logs` writes the log to stderr.
+          if [ -z "${ref}" ] || ! docker buildx history logs --builder "${BUILDER}" "${ref##*/}" > "${RUNNER_TEMP}/build.log" 2>&1; then
+            echo "No build record to check"
+            exit 0
+          fi
+          ./hack/ci-rebuild-guard.sh "${RUNNER_TEMP}/build.log" '^(skeleton|stage1|stage1-merge|[a-z0-9-]+-stage0|kernel-(base|build|modules|misc|default|cloud))$'
+  container-arm64:
+    runs-on: cncf-ubuntu-8-32-arm
+    # Takes the compiled trees from the per-tree jobs, not from the toolchain
+    # job: nothing in the container build reads the toolchain image, and the
+    # toolchain job waits for the kernel. The toolchain still gates publishing
+    # through the `container` job below.
+    needs: [cmake-arm64, systemd-arm64, python-arm64]
+    permissions:
+      packages: write
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Render Dockerfile
+        uses: ./.github/actions/render-dockerfile
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@master
+        with:
+          cleanup: false
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 4
+      - name: Log in to the Container registry
+        uses: docker/login-action@b45d80f862d83dbcd57f89517bcf500b2ab88fb2
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Log in to the Container registry for cache
+        uses: docker/login-action@v4
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_IO_USERNAME }}
+          password: ${{ secrets.QUAY_IO_PASSWORD }}
+      - name: Extract metadata (tags, labels) for Docker
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          labels: |
+            org.opencontainers.image.licenses=Apache-2.0
+      - name: Build and push
+        uses: docker/build-push-action@v7
+        env:
+          SOURCE_DATE_EPOCH: 0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: ./
+          file: ./Dockerfile
+          platforms: linux/arm64
+          push: true
+          tags: ghcr.io/${{ github.repository }}-container:${{ github.ref_name }}-arm64
+          labels: ${{ steps.meta.outputs.labels }}
+          target: container
+          cache-from: |
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage0-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage1-merge-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:rsync-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:cmake-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:kernel-misc-default-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:systemd-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:python-build-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:toolchain-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:container-arm64,mode=max
+          cache-to: ${{ github.ref_name == 'main' && 'type=registry,ref=quay.io/kairos/hadron-build-cache:container-arm64,mode=max,ignore-error=true,compression=zstd,compression-level=3,oci-mediatypes=true,image-manifest=true' || '' }}
+          build-args: |
+            ARCH=aarch64
+            BUILD_ARCH=aarch64
+  container:
+    needs:
+      - container-amd64
+      - container-arm64
+      - toolchain  # a broken toolchain still stops the release
+      # - container-riscv64
+    runs-on: ubuntu-26.04
+    permissions:
+      packages: write
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/metadata-action@v6
+        id: metadata
+        with:
+          images: ghcr.io/${{ github.repository }}-container
+          labels: |
+            org.opencontainers.image.licenses=Apache-2.0
+      - uses: int128/docker-manifest-create-action@v2
+        id: build
+        with:
+          index-annotations: ${{ steps.metadata.outputs.labels }}
+          tags: ${{ steps.metadata.outputs.tags }}
+          sources: |
+            ghcr.io/${{ github.repository }}-container:${{ github.ref_name }}-amd64
+            ghcr.io/${{ github.repository }}-container:${{ github.ref_name }}-arm64
+      - uses: vlaurin/action-ghcr-prune@v0.6.0
+        with:
+          container: "${{ github.event.repository.name }}-container"
+          token: ${{ secrets.GITHUB_TOKEN }}
+          dry-run: 'false'
+          keep-tags-regexes: |
+            ^main$
+            ^v\d+\.\d+\.\d+(-(beta|alpha|rc)[\.-]?\d*)?$
+          prune-tags-regexes: |
+            ^${{ github.ref_name }}-amd64$
+            ^${{ github.ref_name }}-arm64$
+  hadron-bios-amd64:
+    runs-on: cncf-ubuntu-24-96-x86
+    # MODULE_SIGNING_KEY is a secret of this environment, which only main and
+    # release tags may use. See files/kernel/module-signing/README.md.
+    environment: module-signing
+    needs:
+      - container-amd64  # Take advantage of cached layers from the container build
+      - kernel-amd64     # and from the kernel legs, so the kernel is not built again here
+      - systemd-amd64
+    strategy:
+      matrix:
+        kernel: [ "cloud", "default" ]
+        fips: [ "no-fips", "fips" ]
+    permissions:
+      packages: write
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Render Dockerfile
+        uses: ./.github/actions/render-dockerfile
+      - name: Select the kernel module signing key
+        id: modsign
+        uses: ./.github/actions/module-signing-key
+        with:
+          key: ${{ secrets.MODULE_SIGNING_KEY }}
+          required: 'true'
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@master
+        with:
+          cleanup: false
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 4
+      - name: Log in to the Container registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Log in to the Container registry for cache
+        uses: docker/login-action@v4
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_IO_USERNAME }}
+          password: ${{ secrets.QUAY_IO_PASSWORD }}
+      - name: Extract metadata (tags, labels) for Docker
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          labels: |
+            org.opencontainers.image.licenses=Apache-2.0
+      # BuildKit sometimes loses its own content store while it imports
+      # the large registry cache layers in parallel ("failed commit on ref",
+      # "UtimesNanoAt ... no such file or directory"). That is builder
+      # state, not the build, so try once more on the same builder.
+      - name: Build and push
+        id: build
+        continue-on-error: true
+        uses: docker/build-push-action@v7
+        env:
+          SOURCE_DATE_EPOCH: 0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: ./
+          file: ./Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ghcr.io/${{ github.repository }}${{ matrix.kernel == 'cloud' && '-cloud' || '' }}${{ matrix.fips == 'fips' && '-fips' || '' }}:${{ github.ref_name }}-amd64
+          labels: ${{ steps.meta.outputs.labels }}
+          target: default
+          cache-from: |
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage0-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage1-merge-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:rsync-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:cmake-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:kernel-misc-${{ matrix.kernel }}${{ matrix.fips == 'fips' && '-fips' || '' }}-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:systemd${{ matrix.fips == 'fips' && '-fips' || '' }}-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:python-build-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:toolchain-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:container-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:bios-${{ matrix.kernel }}-${{ matrix.fips }}-amd64,mode=max
+          cache-to: ${{ github.ref_name == 'main' && format('type=registry,ref=quay.io/kairos/hadron-build-cache:bios-{0}-{1}-amd64,mode=max,ignore-error=true,compression=zstd,compression-level=3,oci-mediatypes=true,image-manifest=true', matrix.kernel, matrix.fips) || '' }}
+          secret-files: |
+            module-signing-key=${{ steps.modsign.outputs.file }}
+          build-args: |
+            MODULE_SIGNING_CERT_FPR=${{ steps.modsign.outputs.fingerprint }}
+            VERSION=${{ env.VERSION }}
+            BOOTLOADER=grub
+            KERNEL_TYPE=${{ matrix.kernel }}
+            FIPS=${{ matrix.fips }}
+      - name: Build and push (retry)
+        id: build-retry
+        if: steps.build.outcome == 'failure'
+        uses: docker/build-push-action@v7
+        env:
+          SOURCE_DATE_EPOCH: 0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: ./
+          file: ./Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ghcr.io/${{ github.repository }}${{ matrix.kernel == 'cloud' && '-cloud' || '' }}${{ matrix.fips == 'fips' && '-fips' || '' }}:${{ github.ref_name }}-amd64
+          labels: ${{ steps.meta.outputs.labels }}
+          target: default
+          cache-from: |
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage0-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage1-merge-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:rsync-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:cmake-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:kernel-misc-${{ matrix.kernel }}${{ matrix.fips == 'fips' && '-fips' || '' }}-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:systemd${{ matrix.fips == 'fips' && '-fips' || '' }}-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:python-build-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:toolchain-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:container-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:bios-${{ matrix.kernel }}-${{ matrix.fips }}-amd64,mode=max
+          cache-to: ${{ github.ref_name == 'main' && format('type=registry,ref=quay.io/kairos/hadron-build-cache:bios-{0}-{1}-amd64,mode=max,ignore-error=true,compression=zstd,compression-level=3,oci-mediatypes=true,image-manifest=true', matrix.kernel, matrix.fips) || '' }}
+          secret-files: |
+            module-signing-key=${{ steps.modsign.outputs.file }}
+          build-args: |
+            MODULE_SIGNING_CERT_FPR=${{ steps.modsign.outputs.fingerprint }}
+            VERSION=${{ env.VERSION }}
+            BOOTLOADER=grub
+            KERNEL_TYPE=${{ matrix.kernel }}
+            FIPS=${{ matrix.fips }}
+      # The pushed image has to trust the release key and only it, and every
+      # module in it has to be signed by it. A kernel and modules from two
+      # builds, or a build that fell back to the public CI key, fail here.
+      - name: Check the module signing key of the pushed image
+        uses: ./.github/actions/check-module-signer
+        with:
+          image: ghcr.io/${{ github.repository }}${{ matrix.kernel == 'cloud' && '-cloud' || '' }}${{ matrix.fips == 'fips' && '-fips' || '' }}:${{ github.ref_name }}-amd64@${{ steps.build-retry.outputs.digest || steps.build.outputs.digest }}
+          platform: linux/amd64
+          expect: ${{ steps.modsign.outputs.file }}
+          forbid: files/kernel/module-signing/ci-signing-key.pem
+      # Stages that stage0, stage1 and the kernel jobs already cached should never run here.
+      # This turns a silent rebuild (the kernel taking an hour inside an image
+      # job) into a warning on the run summary.
+      - name: Warn about rebuilt upstream stages
+        if: ${{ !cancelled() }}
+        env:
+          METADATA: ${{ steps.build-retry.outputs.metadata || steps.build.outputs.metadata }}
+          BUILDER: ${{ steps.buildx.outputs.name }}
+        run: |
+          # `${METADATA:-{}}` would end at the first `}` and append a stray one
+          # whenever METADATA is set, which breaks jq.
+          meta="${METADATA:-}"
+          [ -n "${meta}" ] || meta='{}'
+          ref=$(jq -r '."buildx.build.ref" // empty' <<< "${meta}")
+          # `history logs` writes the log to stderr.
+          if [ -z "${ref}" ] || ! docker buildx history logs --builder "${BUILDER}" "${ref##*/}" > "${RUNNER_TEMP}/build.log" 2>&1; then
+            echo "No build record to check"
+            exit 0
+          fi
+          ./hack/ci-rebuild-guard.sh "${RUNNER_TEMP}/build.log" '^(skeleton|stage1|stage1-merge|[a-z0-9-]+-stage0|kernel-(base|build|modules|misc|default|cloud))$'
+  hadron-bios-arm64:
+    runs-on: cncf-ubuntu-32-128-arm
+    # MODULE_SIGNING_KEY is a secret of this environment, which only main and
+    # release tags may use. See files/kernel/module-signing/README.md.
+    environment: module-signing
+    needs:
+      - container-arm64  # Take advantage of cached layers from the container build
+      - kernel-arm64     # and from the kernel legs, so the kernel is not built again here
+      - systemd-arm64
+    strategy:
+      matrix:
+        kernel: [ "cloud", "default" ]
+        fips: [ "no-fips", "fips" ]
+    permissions:
+      packages: write
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Render Dockerfile
+        uses: ./.github/actions/render-dockerfile
+      - name: Select the kernel module signing key
+        id: modsign
+        uses: ./.github/actions/module-signing-key
+        with:
+          key: ${{ secrets.MODULE_SIGNING_KEY }}
+          required: 'true'
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@master
+        with:
+          cleanup: false
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 4
+      - name: Log in to the Container registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Log in to the Container registry for cache
+        uses: docker/login-action@v4
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_IO_USERNAME }}
+          password: ${{ secrets.QUAY_IO_PASSWORD }}
+      - name: Extract metadata (tags, labels) for Docker
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          labels: |
+            org.opencontainers.image.licenses=Apache-2.0
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v7
+        env:
+          SOURCE_DATE_EPOCH: 0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: ./
+          file: ./Dockerfile
+          platforms: linux/arm64
+          push: true
+          tags: ghcr.io/${{ github.repository }}${{ matrix.kernel == 'cloud' && '-cloud' || '' }}${{ matrix.fips == 'fips' && '-fips' || '' }}:${{ github.ref_name }}-arm64
+          labels: ${{ steps.meta.outputs.labels }}
+          target: default
+          cache-from: |
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage0-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage1-merge-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:rsync-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:cmake-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:kernel-misc-${{ matrix.kernel }}-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:systemd-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:python-build-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:toolchain-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:container-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:bios-${{ matrix.kernel }}-${{ matrix.fips }}-arm64,mode=max
+          cache-to: ${{ github.ref_name == 'main' && format('type=registry,ref=quay.io/kairos/hadron-build-cache:bios-{0}-{1}-arm64,mode=max,ignore-error=true,compression=zstd,compression-level=3,oci-mediatypes=true,image-manifest=true', matrix.kernel, matrix.fips) || '' }}
+          secret-files: |
+            module-signing-key=${{ steps.modsign.outputs.file }}
+          build-args: |
+            MODULE_SIGNING_CERT_FPR=${{ steps.modsign.outputs.fingerprint }}
+            VERSION=${{ env.VERSION }}
+            BOOTLOADER=grub
+            KERNEL_TYPE=${{ matrix.kernel }}
+            FIPS=${{ matrix.fips }}
+            ARCH=aarch64
+            BUILD_ARCH=aarch64
+      # The pushed image has to trust the release key and only it, and every
+      # module in it has to be signed by it. A kernel and modules from two
+      # builds, or a build that fell back to the public CI key, fail here.
+      - name: Check the module signing key of the pushed image
+        uses: ./.github/actions/check-module-signer
+        with:
+          image: ghcr.io/${{ github.repository }}${{ matrix.kernel == 'cloud' && '-cloud' || '' }}${{ matrix.fips == 'fips' && '-fips' || '' }}:${{ github.ref_name }}-arm64@${{ steps.build.outputs.digest }}
+          platform: linux/arm64
+          expect: ${{ steps.modsign.outputs.file }}
+          forbid: files/kernel/module-signing/ci-signing-key.pem
+  hadron-bios:
+    needs:
+      - hadron-bios-amd64
+      - hadron-bios-arm64
+      - toolchain
+      # - hadron-bios-riscv64
+    runs-on: ubuntu-26.04
+    permissions:
+      packages: write
+      contents: read
+      attestations: write
+      id-token: write
+    strategy:
+      matrix:
+        kernel: [ "cloud", "default" ]
+        fips: [ "no-fips", "fips" ]
+    steps:
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/metadata-action@v6
+        id: metadata
+        with:
+          images: ghcr.io/${{ github.repository }}${{ matrix.kernel == 'cloud' && '-cloud' || '' }}${{ matrix.fips == 'fips' && '-fips' || '' }}
+          labels: |
+            org.opencontainers.image.licenses=Apache-2.0
+      - uses: int128/docker-manifest-create-action@v2
+        id: build
+        with:
+          index-annotations: ${{ steps.metadata.outputs.labels }}
+          tags: ${{ steps.metadata.outputs.tags }}
+          sources: |
+            ghcr.io/${{ github.repository }}${{ matrix.kernel == 'cloud' && '-cloud' || '' }}${{ matrix.fips == 'fips' && '-fips' || '' }}:${{ github.ref_name }}-amd64
+            ghcr.io/${{ github.repository }}${{ matrix.kernel == 'cloud' && '-cloud' || '' }}${{ matrix.fips == 'fips' && '-fips' || '' }}:${{ github.ref_name }}-arm64
+      - uses: vlaurin/action-ghcr-prune@v0.6.0
+        with:
+          container: "${{ github.event.repository.name }}${{ matrix.kernel == 'cloud' && '-cloud' || '' }}${{ matrix.fips == 'fips' && '-fips' || '' }}"
+          token: ${{ secrets.GITHUB_TOKEN }}
+          dry-run: 'false'
+          keep-tags-regexes: |
+            ^main$
+            ^v\d+\.\d+\.\d+(-(beta|alpha|rc)[\.-]?\d*)?$
+          prune-tags-regexes: |
+            ^${{ github.ref_name }}-amd64$
+            ^${{ github.ref_name }}-arm64$
+  hadron-trusted-amd64:
+    runs-on: cncf-ubuntu-26.04-32-128-x86
+    # MODULE_SIGNING_KEY is a secret of this environment, which only main and
+    # release tags may use. See files/kernel/module-signing/README.md.
+    environment: module-signing
+    needs:
+      - container-amd64  # Take advantage of cached layers from the container build
+      - kernel-amd64     # and from the kernel legs, so the kernel is not built again here
+      - systemd-amd64
+    strategy:
+      matrix:
+        kernel: [ "cloud", "default" ]
+        fips: [ "no-fips", "fips" ]
+    permissions:
+      packages: write
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Render Dockerfile
+        uses: ./.github/actions/render-dockerfile
+      - name: Select the kernel module signing key
+        id: modsign
+        uses: ./.github/actions/module-signing-key
+        with:
+          key: ${{ secrets.MODULE_SIGNING_KEY }}
+          required: 'true'
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@master
+        with:
+          cleanup: false
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 4
+      - name: Log in to the Container registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Log in to the Container registry for cache
+        uses: docker/login-action@v4
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_IO_USERNAME }}
+          password: ${{ secrets.QUAY_IO_PASSWORD }}
+      - name: Extract metadata (tags, labels) for Docker
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          labels: |
+            org.opencontainers.image.licenses=Apache-2.0
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v7
+        env:
+          SOURCE_DATE_EPOCH: 0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: ./
+          file: ./Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ghcr.io/${{ github.repository }}${{ matrix.kernel == 'cloud' && '-cloud' || '' }}${{ matrix.fips == 'fips' && '-fips' || '' }}-trusted:${{ github.ref_name }}-amd64
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: |
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage0-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage1-merge-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:rsync-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:cmake-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:kernel-misc-${{ matrix.kernel }}${{ matrix.fips == 'fips' && '-fips' || '' }}-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:systemd-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:python-build-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:toolchain-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:container-amd64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:trusted-${{ matrix.kernel }}-${{ matrix.fips }}-amd64,mode=max
+          cache-to: ${{ github.ref_name == 'main' && format('type=registry,ref=quay.io/kairos/hadron-build-cache:trusted-{0}-{1}-amd64,mode=max,ignore-error=true,compression=zstd,compression-level=3,oci-mediatypes=true,image-manifest=true', matrix.kernel, matrix.fips) || '' }}
+          target: default
+          secret-files: |
+            module-signing-key=${{ steps.modsign.outputs.file }}
+          build-args: |
+            MODULE_SIGNING_CERT_FPR=${{ steps.modsign.outputs.fingerprint }}
+            VERSION=${{ env.VERSION }}
+            BOOTLOADER=systemd
+            KERNEL_TYPE=${{ matrix.kernel }}
+            FIPS=${{ matrix.fips }}
+      # The pushed image has to trust the release key and only it, and every
+      # module in it has to be signed by it. A kernel and modules from two
+      # builds, or a build that fell back to the public CI key, fail here.
+      - name: Check the module signing key of the pushed image
+        uses: ./.github/actions/check-module-signer
+        with:
+          image: ghcr.io/${{ github.repository }}${{ matrix.kernel == 'cloud' && '-cloud' || '' }}${{ matrix.fips == 'fips' && '-fips' || '' }}-trusted:${{ github.ref_name }}-amd64@${{ steps.build.outputs.digest }}
+          platform: linux/amd64
+          expect: ${{ steps.modsign.outputs.file }}
+          forbid: files/kernel/module-signing/ci-signing-key.pem
+      # Stages that stage0, stage1 and the kernel jobs already cached should never run here.
+      # This turns a silent rebuild (the kernel taking an hour inside an image
+      # job) into a warning on the run summary.
+      - name: Warn about rebuilt upstream stages
+        if: ${{ !cancelled() }}
+        env:
+          METADATA: ${{ steps.build.outputs.metadata }}
+          BUILDER: ${{ steps.buildx.outputs.name }}
+        run: |
+          # `${METADATA:-{}}` would end at the first `}` and append a stray one
+          # whenever METADATA is set, which breaks jq.
+          meta="${METADATA:-}"
+          [ -n "${meta}" ] || meta='{}'
+          ref=$(jq -r '."buildx.build.ref" // empty' <<< "${meta}")
+          # `history logs` writes the log to stderr.
+          if [ -z "${ref}" ] || ! docker buildx history logs --builder "${BUILDER}" "${ref##*/}" > "${RUNNER_TEMP}/build.log" 2>&1; then
+            echo "No build record to check"
+            exit 0
+          fi
+          ./hack/ci-rebuild-guard.sh "${RUNNER_TEMP}/build.log" '^(skeleton|stage1|stage1-merge|[a-z0-9-]+-stage0|kernel-(base|build|modules|misc|default|cloud))$'
+  hadron-trusted-arm64:
+    runs-on: cncf-ubuntu-24-96-arm
+    # MODULE_SIGNING_KEY is a secret of this environment, which only main and
+    # release tags may use. See files/kernel/module-signing/README.md.
+    environment: module-signing
+    needs:
+      - container-arm64  # Take advantage of cached layers from the container build
+      - kernel-arm64     # and from the kernel legs, so the kernel is not built again here
+      - systemd-arm64
+    strategy:
+      matrix:
+        kernel: [ "cloud", "default" ]
+        fips: [ "no-fips", "fips" ]
+    permissions:
+      packages: write
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Render Dockerfile
+        uses: ./.github/actions/render-dockerfile
+      - name: Select the kernel module signing key
+        id: modsign
+        uses: ./.github/actions/module-signing-key
+        with:
+          key: ${{ secrets.MODULE_SIGNING_KEY }}
+          required: 'true'
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@master
+        with:
+          cleanup: false
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 4
+      - name: Log in to the Container registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Log in to the Container registry for cache
+        uses: docker/login-action@v4
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_IO_USERNAME }}
+          password: ${{ secrets.QUAY_IO_PASSWORD }}
+      - name: Extract metadata (tags, labels) for Docker
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          labels: |
+            org.opencontainers.image.licenses=Apache-2.0
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v7
+        env:
+          SOURCE_DATE_EPOCH: 0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: ./
+          file: ./Dockerfile
+          platforms: linux/arm64
+          push: true
+          tags: ghcr.io/${{ github.repository }}${{ matrix.kernel == 'cloud' && '-cloud' || '' }}${{ matrix.fips == 'fips' && '-fips' || '' }}-trusted:${{ github.ref_name }}-arm64
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: |
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage0-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage1-merge-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:rsync-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:cmake-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:kernel-misc-${{ matrix.kernel }}-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:systemd-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:python-build-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:toolchain-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:container-arm64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:trusted-${{ matrix.kernel }}-${{ matrix.fips }}-arm64,mode=max
+          cache-to: ${{ github.ref_name == 'main' && format('type=registry,ref=quay.io/kairos/hadron-build-cache:trusted-{0}-{1}-arm64,mode=max,ignore-error=true,compression=zstd,compression-level=3,oci-mediatypes=true,image-manifest=true', matrix.kernel, matrix.fips) || '' }}
+          target: default
+          secret-files: |
+            module-signing-key=${{ steps.modsign.outputs.file }}
+          build-args: |
+            MODULE_SIGNING_CERT_FPR=${{ steps.modsign.outputs.fingerprint }}
+            VERSION=${{ env.VERSION }}
+            BOOTLOADER=systemd
+            KERNEL_TYPE=${{ matrix.kernel }}
+            FIPS=${{ matrix.fips }}
+            ARCH=aarch64
+            BUILD_ARCH=aarch64
+      # The pushed image has to trust the release key and only it, and every
+      # module in it has to be signed by it. A kernel and modules from two
+      # builds, or a build that fell back to the public CI key, fail here.
+      - name: Check the module signing key of the pushed image
+        uses: ./.github/actions/check-module-signer
+        with:
+          image: ghcr.io/${{ github.repository }}${{ matrix.kernel == 'cloud' && '-cloud' || '' }}${{ matrix.fips == 'fips' && '-fips' || '' }}-trusted:${{ github.ref_name }}-arm64@${{ steps.build.outputs.digest }}
+          platform: linux/arm64
+          expect: ${{ steps.modsign.outputs.file }}
+          forbid: files/kernel/module-signing/ci-signing-key.pem
+  hadron-trusted:
+    needs:
+      - hadron-trusted-amd64
+      - hadron-trusted-arm64
+      - toolchain
+    runs-on: ubuntu-26.04
+    permissions:
+      packages: write
+      contents: read
+      attestations: write
+      id-token: write
+    strategy:
+      matrix:
+        kernel: [ "cloud", "default" ]
+        fips: [ "no-fips", "fips" ]
+    steps:
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/metadata-action@v6
+        id: metadata
+        with:
+          images: ghcr.io/${{ github.repository }}${{ matrix.kernel == 'cloud' && '-cloud' || '' }}${{ matrix.fips == 'fips' && '-fips' || '' }}-trusted
+          labels: |
+            org.opencontainers.image.licenses=Apache-2.0
+      - uses: int128/docker-manifest-create-action@v2
+        id: build
+        with:
+          index-annotations: ${{ steps.metadata.outputs.labels }}
+          tags: ${{ steps.metadata.outputs.tags }}
+          sources: |
+            ghcr.io/${{ github.repository }}${{ matrix.kernel == 'cloud' && '-cloud' || '' }}${{ matrix.fips == 'fips' && '-fips' || '' }}-trusted:${{ github.ref_name }}-amd64
+            ghcr.io/${{ github.repository }}${{ matrix.kernel == 'cloud' && '-cloud' || '' }}${{ matrix.fips == 'fips' && '-fips' || '' }}-trusted:${{ github.ref_name }}-arm64
+      - uses: vlaurin/action-ghcr-prune@v0.6.0
+        with:
+          container: "${{ github.event.repository.name }}${{ matrix.kernel == 'cloud' && '-cloud' || '' }}${{ matrix.fips == 'fips' && '-fips' || '' }}-trusted"
+          token: ${{ secrets.GITHUB_TOKEN }}
+          dry-run: 'false'
+          keep-tags-regexes: |
+            ^main$
+            ^v\d+\.\d+\.\d+(-(beta|alpha|rc)[\.-]?\d*)?$
+          prune-tags-regexes: |
+            ^${{ github.ref_name }}-amd64$
+            ^${{ github.ref_name }}-arm64$
+
+  # ============================================================================
+  # RISC-V 64-bit pipeline
+  # ============================================================================
+  # Entirely on x86+QEMU — see the un-split note on the hadron-bios-riscv64
+  # job below and Dockerfile's full-image-final for why no native riscv64
+  # runner is needed any more.
+  #
+  # Dependency graph:
+  #   stage0-riscv64 → stage1-riscv64 → rsync-riscv64 ─┬→ cmake-riscv64 ────────┐
+  #                                                     ├→ kernel-riscv64 (×2) ──┤→ toolchain-riscv64
+  #                                                     ├→ systemd-riscv64 ──────┤       ↓
+  #                                                     └→ python-riscv64 ────────┘  container-riscv64
+  #                                                                                        ↓
+  #                                                                          hadron-bios-riscv64 (x86+QEMU)
+
+  stage0-riscv64:
+    # The riscv64 pipeline is off. Every other riscv64 job needs this one, so it
+    # is switched here, by the HADRON_RISCV64 repository variable, which is not
+    # set. This replaces `if: ${{ false }}`, which actionlint rejects as a
+    # constant condition.
+    if: vars.HADRON_RISCV64 == 'true'
+    runs-on: cncf-ubuntu-32-128-x86
+    permissions:
+      packages: write
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Render Dockerfile
+        uses: ./.github/actions/render-dockerfile
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@master
+        with:
+          cleanup: false
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 4
+      - name: Log in to quay.io for cache
+        uses: docker/login-action@v4
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_IO_USERNAME }}
+          password: ${{ secrets.QUAY_IO_PASSWORD }}
+      - name: Extract metadata (tags, labels) for Docker
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          labels: |
+            org.opencontainers.image.licenses=Apache-2.0
+      - name: Build stage0 (mussel cross-compiler)
+        uses: docker/build-push-action@v7
+        env:
+          SOURCE_DATE_EPOCH: 0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: ./
+          file: ./Dockerfile
+          platforms: linux/riscv64
+          labels: ${{ steps.meta.outputs.labels }}
+          target: stage0
+          cache-from: |
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage0-riscv64,mode=max
+          cache-to: ${{ github.ref_name == 'main' && format('type=registry,ref=quay.io/kairos/hadron-build-cache:stage0-riscv64,{0}', env.CACHE_TO) || '' }}
+          build-args: |
+            ARCH=riscv64
+            BUILD_ARCH=riscv64
+
+  stage1-riscv64:
+    runs-on: cncf-ubuntu-32-128-x86
+    needs: [stage0-riscv64]
+    permissions:
+      packages: write
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Render Dockerfile
+        uses: ./.github/actions/render-dockerfile
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@master
+        with:
+          cleanup: false
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 4
+      - name: Log in to quay.io for cache
+        uses: docker/login-action@v4
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_IO_USERNAME }}
+          password: ${{ secrets.QUAY_IO_PASSWORD }}
+      - name: Extract metadata (tags, labels) for Docker
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          labels: |
+            org.opencontainers.image.licenses=Apache-2.0
+      - name: Build stage1-merge
+        uses: docker/build-push-action@v7
+        env:
+          SOURCE_DATE_EPOCH: 0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: ./
+          file: ./Dockerfile
+          platforms: linux/riscv64
+          labels: ${{ steps.meta.outputs.labels }}
+          target: stage1-merge
+          cache-from: |
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage0-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage1-merge-riscv64,mode=max
+          cache-to: ${{ github.ref_name == 'main' && format('type=registry,ref=quay.io/kairos/hadron-build-cache:stage1-merge-riscv64,{0}', env.CACHE_TO) || '' }}
+          build-args: |
+            ARCH=riscv64
+            BUILD_ARCH=riscv64
+
+  rsync-riscv64:
+    runs-on: cncf-ubuntu-16-64-x86
+    needs: [stage1-riscv64]
+    permissions:
+      packages: write
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Render Dockerfile
+        uses: ./.github/actions/render-dockerfile
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@master
+        with:
+          cleanup: false
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 4
+      - name: Log in to quay.io for cache
+        uses: docker/login-action@v4
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_IO_USERNAME }}
+          password: ${{ secrets.QUAY_IO_PASSWORD }}
+      - name: Extract metadata (tags, labels) for Docker
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          labels: |
+            org.opencontainers.image.licenses=Apache-2.0
+      - name: Build rsync stage
+        uses: docker/build-push-action@v7
+        env:
+          SOURCE_DATE_EPOCH: 0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: ./
+          file: ./Dockerfile
+          platforms: linux/riscv64
+          labels: ${{ steps.meta.outputs.labels }}
+          target: rsync
+          cache-from: |
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage0-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage1-merge-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:rsync-riscv64,mode=max
+          cache-to: ${{ github.ref_name == 'main' && format('type=registry,ref=quay.io/kairos/hadron-build-cache:rsync-riscv64,{0}', env.CACHE_TO) || '' }}
+          build-args: |
+            ARCH=riscv64
+            BUILD_ARCH=riscv64
+
+  cmake-riscv64:
+    runs-on: cncf-ubuntu-32-128-x86
+    needs: [rsync-riscv64]
+    permissions:
+      packages: write
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Render Dockerfile
+        uses: ./.github/actions/render-dockerfile
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@master
+        with:
+          cleanup: false
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 4
+      - name: Log in to quay.io for cache
+        uses: docker/login-action@v4
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_IO_USERNAME }}
+          password: ${{ secrets.QUAY_IO_PASSWORD }}
+      - name: Extract metadata (tags, labels) for Docker
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          labels: |
+            org.opencontainers.image.licenses=Apache-2.0
+      - name: Build cmake
+        uses: docker/build-push-action@v7
+        env:
+          SOURCE_DATE_EPOCH: 0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: ./
+          file: ./Dockerfile
+          platforms: linux/riscv64
+          labels: ${{ steps.meta.outputs.labels }}
+          target: cmake
+          cache-from: |
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage0-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage1-merge-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:rsync-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:cmake-riscv64,mode=max
+          cache-to: ${{ github.ref_name == 'main' && format('type=registry,ref=quay.io/kairos/hadron-build-cache:cmake-riscv64,{0}', env.CACHE_TO) || '' }}
+          build-args: |
+            ARCH=riscv64
+            BUILD_ARCH=riscv64
+
+  kernel-riscv64:
+    runs-on: cncf-ubuntu-32-128-x86
+    needs: [rsync-riscv64]
+    strategy:
+      matrix:
+        kernel: [cloud, default]
+    permissions:
+      packages: write
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Render Dockerfile
+        uses: ./.github/actions/render-dockerfile
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@master
+        with:
+          cleanup: false
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 4
+      - name: Log in to quay.io for cache
+        uses: docker/login-action@v4
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_IO_USERNAME }}
+          password: ${{ secrets.QUAY_IO_PASSWORD }}
+      - name: Extract metadata (tags, labels) for Docker
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          labels: |
+            org.opencontainers.image.licenses=Apache-2.0
+      - name: Build kernel + modules (kernel-artifacts target)
+        uses: docker/build-push-action@v7
+        env:
+          SOURCE_DATE_EPOCH: 0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: ./
+          file: ./Dockerfile
+          platforms: linux/riscv64
+          labels: ${{ steps.meta.outputs.labels }}
+          target: kernel-artifacts
+          cache-from: |
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage0-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage1-merge-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:rsync-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:kernel-misc-${{ matrix.kernel }}-riscv64,mode=max
+          cache-to: ${{ github.ref_name == 'main' && format('type=registry,ref=quay.io/kairos/hadron-build-cache:kernel-misc-{0}-riscv64,{1}', matrix.kernel, env.CACHE_TO) || '' }}
+          build-args: |
+            ARCH=riscv64
+            BUILD_ARCH=riscv64
+            KERNEL_TYPE=${{ matrix.kernel }}
+
+  systemd-riscv64:
+    runs-on: cncf-ubuntu-16-64-x86
+    needs: [rsync-riscv64]
+    permissions:
+      packages: write
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Render Dockerfile
+        uses: ./.github/actions/render-dockerfile
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@master
+        with:
+          cleanup: false
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 4
+      - name: Log in to quay.io for cache
+        uses: docker/login-action@v4
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_IO_USERNAME }}
+          password: ${{ secrets.QUAY_IO_PASSWORD }}
+      - name: Extract metadata (tags, labels) for Docker
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          labels: |
+            org.opencontainers.image.licenses=Apache-2.0
+      - name: Build systemd
+        uses: docker/build-push-action@v7
+        env:
+          SOURCE_DATE_EPOCH: 0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: ./
+          file: ./Dockerfile
+          platforms: linux/riscv64
+          labels: ${{ steps.meta.outputs.labels }}
+          target: systemd
+          cache-from: |
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage0-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage1-merge-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:rsync-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:systemd-riscv64,mode=max
+          cache-to: ${{ github.ref_name == 'main' && format('type=registry,ref=quay.io/kairos/hadron-build-cache:systemd-riscv64,{0}', env.CACHE_TO) || '' }}
+          build-args: |
+            ARCH=riscv64
+            BUILD_ARCH=riscv64
+
+  python-riscv64:
+    runs-on: cncf-ubuntu-16-64-x86
+    needs: [rsync-riscv64]
+    permissions:
+      packages: write
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Render Dockerfile
+        uses: ./.github/actions/render-dockerfile
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@master
+        with:
+          cleanup: false
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 4
+      - name: Log in to quay.io for cache
+        uses: docker/login-action@v4
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_IO_USERNAME }}
+          password: ${{ secrets.QUAY_IO_PASSWORD }}
+      - name: Extract metadata (tags, labels) for Docker
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          labels: |
+            org.opencontainers.image.licenses=Apache-2.0
+      - name: Build python-build
+        uses: docker/build-push-action@v7
+        env:
+          SOURCE_DATE_EPOCH: 0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: ./
+          file: ./Dockerfile
+          platforms: linux/riscv64
+          labels: ${{ steps.meta.outputs.labels }}
+          target: python-build
+          cache-from: |
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage0-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage1-merge-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:rsync-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:python-build-riscv64,mode=max
+          cache-to: ${{ github.ref_name == 'main' && format('type=registry,ref=quay.io/kairos/hadron-build-cache:python-build-riscv64,{0}', env.CACHE_TO) || '' }}
+          build-args: |
+            ARCH=riscv64
+            BUILD_ARCH=riscv64
+
+  toolchain-riscv64:
+    runs-on: cncf-ubuntu-16-64-x86
+    needs: [cmake-riscv64, kernel-riscv64, systemd-riscv64, python-riscv64]
+    permissions:
+      packages: write
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Render Dockerfile
+        uses: ./.github/actions/render-dockerfile
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@master
+        with:
+          cleanup: false
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 4
+      - name: Log in to the Container registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Log in to quay.io for cache
+        uses: docker/login-action@v4
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_IO_USERNAME }}
+          password: ${{ secrets.QUAY_IO_PASSWORD }}
+      - name: Extract metadata (tags, labels) for Docker
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          labels: |
+            org.opencontainers.image.licenses=Apache-2.0
+      - name: Build and push toolchain
+        uses: docker/build-push-action@v7
+        env:
+          SOURCE_DATE_EPOCH: 0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: ./
+          file: ./Dockerfile
+          platforms: linux/riscv64
+          push: true
+          tags: ghcr.io/${{ github.repository }}-toolchain:${{ github.ref_name }}-riscv64
+          labels: ${{ steps.meta.outputs.labels }}
+          target: toolchain
+          cache-from: |
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage0-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage1-merge-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:rsync-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:cmake-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:kernel-misc-default-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:systemd-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:python-build-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:toolchain-riscv64,mode=max
+          cache-to: ${{ github.ref_name == 'main' && format('type=registry,ref=quay.io/kairos/hadron-build-cache:toolchain-riscv64,{0}', env.CACHE_TO) || '' }}
+          build-args: |
+            ARCH=riscv64
+            BUILD_ARCH=riscv64
+
+  container-riscv64:
+    runs-on: cncf-ubuntu-16-64-x86
+    needs: [toolchain-riscv64]
+    permissions:
+      packages: write
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Render Dockerfile
+        uses: ./.github/actions/render-dockerfile
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@master
+        with:
+          cleanup: false
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 4
+      - name: Log in to the Container registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Log in to quay.io for cache
+        uses: docker/login-action@v4
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_IO_USERNAME }}
+          password: ${{ secrets.QUAY_IO_PASSWORD }}
+      - name: Extract metadata (tags, labels) for Docker
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          labels: |
+            org.opencontainers.image.licenses=Apache-2.0
+      - name: Build and push container
+        uses: docker/build-push-action@v7
+        env:
+          SOURCE_DATE_EPOCH: 0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: ./
+          file: ./Dockerfile
+          platforms: linux/riscv64
+          push: true
+          tags: ghcr.io/${{ github.repository }}-container:${{ github.ref_name }}-riscv64
+          labels: ${{ steps.meta.outputs.labels }}
+          target: container
+          cache-from: |
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage0-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage1-merge-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:rsync-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:cmake-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:kernel-misc-default-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:systemd-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:python-build-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:toolchain-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:container-riscv64,mode=max
+          cache-to: ${{ github.ref_name == 'main' && format('type=registry,ref=quay.io/kairos/hadron-build-cache:container-riscv64,{0}', env.CACHE_TO) || '' }}
+          build-args: |
+            ARCH=riscv64
+            BUILD_ARCH=riscv64
+      - name: Test container image
+        uses: docker/build-push-action@v7
+        env:
+          SOURCE_DATE_EPOCH: 0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: ./
+          file: ./Dockerfile
+          platforms: linux/riscv64
+          target: container-test
+          cache-from: |
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage0-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage1-merge-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:rsync-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:cmake-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:kernel-misc-default-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:systemd-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:python-build-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:toolchain-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:container-riscv64,mode=max
+          build-args: |
+            ARCH=riscv64
+            BUILD_ARCH=riscv64
+
+  # x86+QEMU, whole way through: builds default (which now includes what used
+  # to be the native-only preset-all step) in one job, no OCI hand-off. See
+  # the equivalent comment in PR_riscv64.yml and Dockerfile's
+  # full-image-final for why the split (and the native riscv64 runner it
+  # needed) is gone.
+  hadron-bios-riscv64:
+    runs-on: cncf-ubuntu-26.04-32-128-x86
+    needs: [container-riscv64]
+    timeout-minutes: 360
+    strategy:
+      matrix:
+        kernel: [cloud, default]
+    permissions:
+      packages: write
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Render Dockerfile
+        uses: ./.github/actions/render-dockerfile
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@master
+        with:
+          cleanup: false
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 4
+      - name: Log in to the Container registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Log in to quay.io for cache
+        uses: docker/login-action@v4
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_IO_USERNAME }}
+          password: ${{ secrets.QUAY_IO_PASSWORD }}
+      - name: Extract metadata (tags, labels) for Docker
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          labels: |
+            org.opencontainers.image.licenses=Apache-2.0
+      - name: Build and push default image (${{ matrix.kernel }})
+        uses: docker/build-push-action@v7
+        env:
+          SOURCE_DATE_EPOCH: 0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: ./
+          file: ./Dockerfile
+          platforms: linux/riscv64
+          push: true
+          tags: ghcr.io/${{ github.repository }}${{ matrix.kernel == 'cloud' && '-cloud' || '' }}:${{ github.ref_name }}-riscv64
+          labels: ${{ steps.meta.outputs.labels }}
+          target: default
+          cache-from: |
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage0-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:stage1-merge-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:rsync-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:cmake-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:kernel-misc-${{ matrix.kernel }}-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:systemd-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:python-build-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:toolchain-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:container-riscv64,mode=max
+            type=registry,ref=quay.io/kairos/hadron-build-cache:grub-${{ matrix.kernel }}-riscv64,mode=max
+          cache-to: ${{ github.ref_name == 'main' && format('type=registry,ref=quay.io/kairos/hadron-build-cache:grub-{0}-riscv64,{1}', matrix.kernel, env.CACHE_TO_MIN) || '' }}
+          build-args: |
+            VERSION=${{ env.VERSION }}
+            BOOTLOADER=grub
+            KERNEL_TYPE=${{ matrix.kernel }}
+            ARCH=riscv64
+            BUILD_ARCH=riscv64
+
+  # ============================================================================
+  # Image size history
+  # ============================================================================
+  # Records the uncompressed size of each shipped :main image once per merge and
+  # appends it to a durable time series on the dedicated `size-history` branch
+  # (size-history.csv + a regenerated Markdown table and SVG chart). Unlike the
+  # per-PR report's step summary, this survives log/summary purging so we can see
+  # how the images grow over time. Informational only: never blocks the build.
+  size-history:
+    if: ${{ github.ref_name == 'main' }}
+    needs:
+      - hadron-bios
+      - hadron-trusted
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write   # push the size-history branch
+      packages: read    # pull the :main images
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Log in to ghcr.io (to read :main images)
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Record image sizes and render history
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          REPO='${{ github.repository }}'
+          BRANCH='size-history'
+          DATA_DIR="${RUNNER_TEMP}/size-history"
+          REMOTE="https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git"
+          # Load the existing history branch, or start a fresh orphan one.
+          if git clone --quiet --branch "$BRANCH" --single-branch "$REMOTE" "$DATA_DIR" 2>/dev/null; then
+            echo "Loaded existing '$BRANCH' branch"
+          else
+            echo "No '$BRANCH' branch yet; starting a fresh one"
+            mkdir -p "$DATA_DIR"
+            git -C "$DATA_DIR" init -q -b "$BRANCH"
+          fi
+          # Build a "<merge-sha> <release-tag>" map so the rendered history table
+          # can annotate a merge with its release version (a release shares the
+          # merge's sha, so it never becomes a second row). We take the commit
+          # each tag points at (dereferencing annotated tags) and keep only tags
+          # that correspond to a published release, falling back to all tags if
+          # the releases API is unavailable. A missing map just means no
+          # annotations — never fail the history on it.
+          TAGS_FILE="${RUNNER_TEMP}/release-tags.txt"
+          : >"$TAGS_FILE"
+          RELEASES="$(gh api "repos/${REPO}/releases" --paginate \
+            --jq '.[].tag_name' 2>/dev/null || true)"
+          git ls-remote --tags "$REMOTE" 2>/dev/null | awk '
+            { sha=$1; ref=$2; d=0
+              if (ref ~ /\^\{\}$/) { d=1; sub(/\^\{\}$/, "", ref) }
+              sub(/^refs\/tags\//, "", ref)
+              if (d) commit[ref]=sha; else if (!(ref in light)) light[ref]=sha
+            }
+            END {
+              for (t in commit) print commit[t], t
+              for (t in light)  if (!(t in commit)) print light[t], t
+            }' >"${RUNNER_TEMP}/all-tags.txt" || true
+          if [ -n "$RELEASES" ]; then
+            awk 'NR==FNR{rel[$0]=1; next} ($2 in rel)' \
+              <(printf '%s\n' "$RELEASES") "${RUNNER_TEMP}/all-tags.txt" \
+              >"$TAGS_FILE" || true
+          else
+            cp "${RUNNER_TEMP}/all-tags.txt" "$TAGS_FILE" 2>/dev/null || true
+          fi
+          "${GITHUB_WORKSPACE}/.github/scripts/size-history.sh" all \
+            "${DATA_DIR}/size-history.csv" '${{ github.sha }}' "$REPO" "$DATA_DIR" \
+            "$TAGS_FILE" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Publish history branch
+        # Never fail the build on a history hiccup; the step summary above is
+        # still written even if the commit/push cannot complete.
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          REPO='${{ github.repository }}'
+          BRANCH='size-history'
+          DATA_DIR="${RUNNER_TEMP}/size-history"
+          REMOTE="https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git"
+          cd "$DATA_DIR"
+          git add size-history.csv SIZE_HISTORY.md size-history.svg
+          if git diff --cached --quiet; then
+            echo "No size changes to commit"
+            exit 0
+          fi
+          git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -q -m "size-history: ${{ github.sha }}"
+          # Merges can land close together: rebase-and-retry on push rejection so
+          # two runs don't clobber each other's history.
+          for attempt in 1 2 3 4 5; do
+            if git push --quiet "$REMOTE" "HEAD:${BRANCH}"; then
+              echo "Pushed history (attempt ${attempt})"
+              exit 0
+            fi
+            echo "Push rejected (attempt ${attempt}); syncing and retrying"
+            if git fetch --quiet "$REMOTE" "$BRANCH"; then
+              git rebase --quiet FETCH_HEAD || { git rebase --abort || true; }
+            fi
+            sleep $((attempt * 3))
+          done
+          echo "Could not push history after retries" >&2
+          exit 1
+
+  # How long every job waited for a runner and how long it ran, on the run
+  # summary and as an artifact, so changes to runners and caching can be
+  # compared run to run.
+  timing-report:
+    if: ${{ always() && !cancelled() }}
+    needs:
+      - hadron-bios
+      - hadron-trusted
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: hack
+      - name: Report job timings
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./hack/ci-timing-report.sh timings.json
+      - uses: actions/upload-artifact@v7
+        if: ${{ hashFiles('timings.json') != '' }}
+        with:
+          name: ci-timings
+          path: timings.json
+          retention-days: 30
+  release-notes:
+    name: Update release notes with component manifest
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Generate component manifest (markdown)
+        run: ./hack/gen-components.sh --ref "${GITHUB_REF_NAME}" --name release --out-dir . --format md
+
+      - name: Create or update the GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "$TAG" --generate-notes
+          fi
+          # Keep the existing notes, replacing any components section a
+          # previous run of this job wrote.
+          gh release view "$TAG" --json body --jq .body > existing.md || : > existing.md
+          ./.github/scripts/release-notes-body.sh existing.md release.md > final.md
+          gh release edit "$TAG" --notes-file final.md
+
+  # Tells Slack when a release build fails. It runs only for a release tag,
+  # not for main builds, and not when the run was cancelled. A dispatched
+  # run on a tag has no "failure" of its own, so this watches every job.
+  notify-release-failure:
+    name: Tell Slack the release build failed
+    runs-on: ubuntu-latest
+    if: failure() && startsWith(github.ref, 'refs/tags/v')
+    needs: [populate-sources, stage0-amd64, stage1-amd64, rsync-amd64, cmake-amd64, kernel-amd64, systemd-amd64, python-amd64, stage0-arm64, stage1-arm64, rsync-arm64, cmake-arm64, kernel-arm64, systemd-arm64, python-arm64, toolchain-amd64, toolchain-arm64, toolchain, container-amd64, container-arm64, container, hadron-bios-amd64, hadron-bios-arm64, hadron-bios, hadron-trusted-amd64, hadron-trusted-arm64, hadron-trusted, stage0-riscv64, stage1-riscv64, rsync-riscv64, cmake-riscv64, kernel-riscv64, systemd-riscv64, python-riscv64, toolchain-riscv64, container-riscv64, hadron-bios-riscv64, size-history, release-notes]
+    permissions:
+      contents: read
+    steps:
+      - name: Post to Slack
+        env:
+          SLACK_RELEASE_WEBHOOK: ${{ secrets.SLACK_RELEASE_WEBHOOK }}
+          TAG: ${{ github.ref_name }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -z "${SLACK_RELEASE_WEBHOOK:-}" ]; then
+            echo "::warning::Hadron ${TAG} release build failed: ${RUN_URL}"
+            exit 0
+          fi
+          if ! curl -fsS -X POST -H 'Content-Type: application/json' \
+            --data "$(jq -n --arg t "Hadron \`${TAG}\` release build failed." --arg u "${RUN_URL}" '{text:$t,url:$u}')" \
+            "${SLACK_RELEASE_WEBHOOK}"; then
+            echo "::warning::Slack post failed for ${TAG}"
+          fi

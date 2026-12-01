@@ -1,0 +1,336 @@
+name: Populate source caches
+
+# Publishes upstream source tarballs to
+# ghcr.io/kairos-io/hadron-sources/<pkg>:<version> so the main build
+# never fetches from upstream mirrors. Each package is cached as its
+# own OCI image, tagged by version; bumping one package's version
+# invalidates only that image's tag, never the others.
+#
+# Runs whenever sources.yaml, Dockerfile, or this workflow changes.
+# Idempotent per-package: if the target tag already exists on ghcr AND
+# covers every required platform, the matrix cell short-circuits after
+# one manifest inspect. Only missing tags (or tags missing platforms)
+# trigger a fetch-verify-publish. SHA256 mismatch fails the cell; only
+# this workflow is allowed to talk to upstream mirrors from CI.
+#
+# The set of cached packages is driven by sources.yaml. Adding a
+# package is: declare `ARG <VERSION_ARG>=<version>` in the global
+# ARG block of the Dockerfile, append an entry to sources.yaml with
+# its version_arg, sha256, url template, and filename; flip the
+# corresponding Dockerfile downloader stage to
+# `FROM ${SOURCES_REPO}/<pkg>:${<version_arg>}`.
+# The version this workflow publishes is the ARG default in the
+# Dockerfile (single source of truth); sources.yaml only carries the
+# fetch metadata keyed by version_arg.
+
+on:
+  # PR workflows and build-multiarch-images call this via
+  # workflow_call, then depend on it via `needs: populate-sources`.
+  # That gates every docker/build-push-action until each ghcr
+  # source image the Dockerfile references has been published (or
+  # short-circuited as "already published"). Without this gating,
+  # toolchain runs in parallel with populate-sources and its
+  # `FROM ghcr.io/.../pkg:VER` can fail with "not found" on a cold
+  # cache push where populate-sources hasn't finished yet.
+  workflow_call: {}
+  # Manual button on the Actions page for one-off publishes.
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  # Must match the `ARG SOURCES_REPO` default in the Dockerfile: that is
+  # where the build pulls these images back from.
+  REPO_PREFIX: ghcr.io/kairos-io/hadron-sources
+  REQUIRED_PLATFORMS: linux/amd64 linux/arm64 linux/riscv64
+
+jobs:
+  # Read sources.yaml and, for each package, check whether ghcr already
+  # has a multi-arch tag with every required platform present. Emit a
+  # JSON array containing ONLY the packages that need publishing.
+  #
+  # Doing this filter in one job saves ~30s of runner-provisioning
+  # overhead per matrix cell we would otherwise fan out to. On warm
+  # cache (every ghcr tag already complete) the populate matrix ends
+  # up empty and the entire workflow finishes in ~1 min. Only genuine
+  # version bumps trigger the matrix fanout.
+  discover:
+    runs-on: ubuntu-latest
+    outputs:
+      pkgs: ${{ steps.list.outputs.pkgs }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: list
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO_PREFIX: ${{ env.REPO_PREFIX }}
+          REQUIRED_PLATFORMS: ${{ env.REQUIRED_PLATFORMS }}
+        run: |
+          set -euo pipefail
+          pkgs=$(python3 <<'PY'
+          import json, os, sys, urllib.request, urllib.error
+          from concurrent.futures import ThreadPoolExecutor
+          try:
+              import yaml
+          except ImportError:
+              import subprocess
+              subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--quiet', 'PyYAML'])
+              import yaml
+
+          data = yaml.safe_load(open('sources.yaml')) or {}
+          packages = data.get('packages') or {}
+          repo_prefix = os.environ['REPO_PREFIX']
+          required = set(os.environ['REQUIRED_PLATFORMS'].split())
+          token = os.environ.get('GHCR_TOKEN', '')
+
+          # Dockerfile is the single source of truth for pinned versions:
+          # each sources.yaml entry names a `version_arg`, and the matching
+          # `ARG <version_arg>=<version>` default lives in the Dockerfile's
+          # global ARG block. Parse those defaults once here and index by
+          # ARG name.
+          import re
+          arg_defaults = {}
+          arg_re = re.compile(r'^ARG ([A-Z0-9_]+)=(.*)$')
+          with open('Dockerfile') as f:
+              for line in f:
+                  m = arg_re.match(line.rstrip('\n'))
+                  if not m:
+                      continue
+                  name, value = m.group(1), m.group(2).strip()
+                  if value.startswith('"') and value.endswith('"'):
+                      value = value[1:-1]
+                  arg_defaults[name] = value
+
+          INDEX_TYPES = {
+              'application/vnd.oci.image.index.v1+json',
+              'application/vnd.docker.distribution.manifest.list.v2+json',
+          }
+
+          def needs_publish(pkg):
+              spec = packages[pkg]
+              version_arg = spec.get('version_arg', '')
+              version = arg_defaults.get(version_arg, '')
+              if not version_arg or not version:
+                  sys.exit(f'package {pkg!r}: missing ARG {version_arg!r} default in Dockerfile')
+              # ghcr's registry API: get a token, GET the manifest.
+              # 404 => tag missing; wrong-shape => needs republish;
+              # missing platforms => needs republish.
+              path = repo_prefix.replace('ghcr.io/', '', 1)
+              scope = f'repository:{path}/{pkg}:pull'
+              try:
+                  req = urllib.request.Request(
+                      f'https://ghcr.io/token?service=ghcr.io&scope={scope}'
+                  )
+                  if token:
+                      # Basic auth with the workflow token as password unlocks
+                      # private packages if any; public ones work anonymously.
+                      import base64
+                      basic = base64.b64encode(f'x:{token}'.encode()).decode()
+                      req.add_header('Authorization', f'Basic {basic}')
+                  with urllib.request.urlopen(req, timeout=15) as r:
+                      pull_token = json.loads(r.read()).get('token', '')
+              except urllib.error.URLError:
+                  return pkg  # can't even negotiate; safer to try publishing
+              try:
+                  req = urllib.request.Request(
+                      f'https://ghcr.io/v2/{path}/{pkg}/manifests/{version}',
+                      headers={
+                          'Authorization': f'Bearer {pull_token}',
+                          'Accept': ','.join([
+                              'application/vnd.oci.image.index.v1+json',
+                              'application/vnd.oci.image.manifest.v1+json',
+                              'application/vnd.docker.distribution.manifest.list.v2+json',
+                              'application/vnd.docker.distribution.manifest.v2+json',
+                          ]),
+                      },
+                  )
+                  with urllib.request.urlopen(req, timeout=15) as r:
+                      m = json.loads(r.read())
+              except urllib.error.HTTPError as e:
+                  if e.code == 404:
+                      return pkg
+                  return pkg
+              if m.get('mediaType') not in INDEX_TYPES:
+                  return pkg
+              present = set()
+              for sub in m.get('manifests', []):
+                  p = sub.get('platform', {})
+                  arch = p.get('architecture', '')
+                  os_ = p.get('os', '')
+                  if arch and os_ and arch != 'unknown':
+                      present.add(f'{os_}/{arch}')
+              if not required.issubset(present):
+                  return pkg
+              return None
+
+          names = sorted(packages.keys())
+          with ThreadPoolExecutor(max_workers=20) as ex:
+              to_publish = sorted(x for x in ex.map(needs_publish, names) if x)
+          print(f'checked {len(names)} packages, {len(to_publish)} need publish', file=sys.stderr)
+          print(json.dumps(to_publish))
+          PY
+          )
+          echo "pkgs=$pkgs" >> "$GITHUB_OUTPUT"
+          echo "Packages needing publish: $pkgs"
+
+  populate:
+    needs: discover
+    runs-on: ubuntu-latest
+    # Fork PRs don't have secrets.GITHUB_TOKEN with packages:write; skip
+    # them here. When a fork bumps a version, the maintainer runs this
+    # workflow via workflow_dispatch on a maintainer-owned branch first.
+    if: >-
+      needs.discover.outputs.pkgs != '[]' && (
+        github.event_name != 'pull_request' ||
+        github.event.pull_request.head.repo.full_name == github.repository
+      )
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        pkg: ${{ fromJSON(needs.discover.outputs.pkgs) }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Extract metadata for ${{ matrix.pkg }}
+        id: meta
+        env:
+          PKG: ${{ matrix.pkg }}
+        # Reads the version_arg / sha256 / urls / filename from sources.yaml
+        # and looks up the pinned version from the matching
+        # `ARG <version_arg>=<version>` default in the Dockerfile (the
+        # single source of truth). Writes the computed
+        # (version, url, filename, sha256, tag) to step outputs.
+        run: |
+          set -euo pipefail
+          python3 <<'PY' >> "$GITHUB_OUTPUT"
+          import os, re, sys
+          try:
+              import yaml
+          except ImportError:
+              import subprocess
+              subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--quiet', 'PyYAML'])
+              import yaml
+          pkg = os.environ['PKG']
+          data = yaml.safe_load(open('sources.yaml')) or {}
+          spec = (data.get('packages') or {}).get(pkg)
+          if spec is None:
+              sys.exit(f'package {pkg!r} missing from sources.yaml')
+          for field in ('version_arg', 'sha256', 'filename', 'urls'):
+              if not spec.get(field):
+                  sys.exit(f'package {pkg!r} missing field {field!r}')
+          if not isinstance(spec['urls'], list) or not spec['urls']:
+              sys.exit(f'package {pkg!r}: urls must be a non-empty list')
+          version_arg = spec['version_arg']
+          arg_re = re.compile(rf'^ARG {re.escape(version_arg)}=(.*)$')
+          version = ''
+          with open('Dockerfile') as f:
+              for line in f:
+                  m = arg_re.match(line.rstrip('\n'))
+                  if m:
+                      value = m.group(1).strip()
+                      if value.startswith('"') and value.endswith('"'):
+                          value = value[1:-1]
+                      version = value
+                      break
+          if not version:
+              sys.exit(f'package {pkg!r}: no ARG {version_arg}= default in Dockerfile')
+          version_underscore = version.replace('.', '_')
+          version_major_minor = '.'.join(version.split('.')[:2])
+          urls = [
+              u.replace('${version_underscore}', version_underscore)
+               .replace('${version_major_minor}', version_major_minor)
+               .replace('${version}', version)
+              for u in spec['urls']
+          ]
+          if any(' ' in u or '\t' in u or '\n' in u for u in urls):
+              sys.exit(f'package {pkg!r} URL contains whitespace, would break the fetch loop')
+          filename = spec['filename']
+          sha256 = spec['sha256']
+          tag = f"{os.environ['REPO_PREFIX']}/{pkg}:{version}"
+          print(f'version={version}')
+          print(f'urls={" ".join(urls)}')
+          print(f'filename={filename}')
+          print(f'sha256={sha256}')
+          print(f'tag={tag}')
+          PY
+
+      - name: Log in to ghcr
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up buildx
+        uses: docker/setup-buildx-action@master
+
+      - name: Fetch, verify, publish
+        env:
+          PKG: ${{ matrix.pkg }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          URLS: ${{ steps.meta.outputs.urls }}
+          FILENAME: ${{ steps.meta.outputs.filename }}
+          EXPECTED_SHA: ${{ steps.meta.outputs.sha256 }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        # Canonical upstream fetch. Runs only in this workflow (which
+        # gates on Dockerfile / sources.yaml changes) so a transient
+        # upstream outage here does not affect regular builds - once a
+        # version has been published to ghcr, no upstream is touched.
+        # URLS is a whitespace-separated list of candidate URLs, tried
+        # in order. Single-url packages just have one entry.
+        #
+        # SHA verification happens INSIDE the loop so a URL that returns
+        # non-empty-but-wrong content (a 502 HTML error page, a redirect
+        # to a directory listing, an entirely different tarball) is
+        # rejected and the next URL is tried. Otherwise the first URL
+        # that responds with any bytes wins even if those bytes are
+        # bogus, and every fallback URL becomes useless.
+        run: |
+          set -uo pipefail
+          mkdir -p ctx/sources/downloads
+          out="ctx/sources/downloads/$FILENAME"
+          matched=0
+          for url in $URLS; do
+              echo "Fetching $url"
+              rm -f "$out"
+              if ! wget -q --timeout=60 --tries=2 "$url" -O "$out"; then
+                  echo "  fetch failed, trying next URL"
+                  continue
+              fi
+              actual=$(sha256sum "$out" | awk '{print $1}')
+              if [ "$actual" = "$EXPECTED_SHA" ]; then
+                  echo "  SHA256 verified: $actual"
+                  matched=1
+                  break
+              fi
+              echo "  SHA256 mismatch (expected $EXPECTED_SHA, got $actual), trying next URL"
+          done
+          if [ "$matched" -eq 0 ]; then
+              echo "No URL served the expected bytes for $PKG-$VERSION."
+              echo "Either every upstream is down, or the pinned sha in sources.yaml"
+              echo "no longer matches what upstream serves (retagged / repacked)."
+              exit 1
+          fi
+
+          # Minimal scratch image with just the tarball at the exact
+          # path the Dockerfile expects downstream via COPY --from.
+          # Built for every arch the toolchain targets; since the
+          # tarball is arch-independent, all sub-manifests share the
+          # same content-addressed layer.
+          cat > ctx/Dockerfile <<EOF
+          FROM scratch
+          COPY sources/downloads/$FILENAME /sources/downloads/$FILENAME
+          EOF
+
+          docker buildx build \
+              --push \
+              --platform linux/amd64,linux/arm64,linux/riscv64 \
+              --tag "$TAG" \
+              ctx/
+          echo "Published $TAG"
